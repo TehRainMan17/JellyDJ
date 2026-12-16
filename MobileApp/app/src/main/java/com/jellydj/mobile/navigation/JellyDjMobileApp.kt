@@ -548,7 +548,7 @@ private fun LoginScreen(
     var serverUrl by remember { mutableStateOf(initialServerUrl) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var rememberMe by remember { mutableStateOf(false) }
+    var rememberMe by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var stage by remember { mutableStateOf(initialStage) }

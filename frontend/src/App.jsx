@@ -38,6 +38,7 @@ import PlaylistImportDetail from './pages/PlaylistImportDetail.jsx'
 import ImportSetup from './pages/ImportSetup.jsx'
 import { useAuth } from './contexts/AuthContext.jsx'
 import { _wireAuth } from './lib/api.js'
+import Mixes from './pages/Mixes.jsx'
 
 // ── Wire api.js to auth context ───────────────────────────────────────────────
 function ApiWire() {
@@ -95,6 +96,7 @@ export default function App() {
           <Route index element={<Navigate to="/dashboard" replace />} />
           <Route path="dashboard"   element={<Dashboard />} />
           <Route path="playlists"   element={<Playlists />} />
+          <Route path="mixes"       element={<Mixes />} />
           <Route path="discovery"   element={<DiscoveryQueue />} />
           <Route path="insights"    element={<Insights />} />
           <Route path="exclusions"  element={<RequireAdmin><AlbumExclusions /></RequireAdmin>} />

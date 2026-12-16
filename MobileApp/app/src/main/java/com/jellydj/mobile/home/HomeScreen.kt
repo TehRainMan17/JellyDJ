@@ -84,7 +84,8 @@ import java.util.Calendar
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(
+@Suppress("unused")
+private fun LegacyHomeScreen(
     container: AppContainer,
     playerViewModel: PlayerViewModel,
     onSessionInvalid: () -> Unit,

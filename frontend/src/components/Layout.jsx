@@ -4,7 +4,7 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, ListMusic, Telescope, Settings,
   Plug, BarChart2, Menu, X, ChevronRight, Ban, LogOut, UserCog,
-  DatabaseBackup, ArrowDownToLine,
+  DatabaseBackup, ArrowDownToLine, Sparkles,
 } from 'lucide-react'
 import logoUrl from '/logo-64.png'
 import { useAuth } from '../contexts/AuthContext.jsx'
@@ -13,6 +13,7 @@ import UserAvatar from './UserAvatar.jsx'
 // Nav items — mark admin-only ones
 const NAV = [
   { to: '/dashboard',                icon: LayoutDashboard, label: 'Dashboard'                          },
+  { to: '/mixes',                    icon: Sparkles,         label: 'Smart Mixes'                        },
   { to: '/playlists',                icon: ListMusic,        label: 'Playlists'                          },
   { to: '/discovery',                icon: Telescope,        label: 'Discovery'                          },
   { to: '/insights',                 icon: BarChart2,        label: 'Insights'                           },

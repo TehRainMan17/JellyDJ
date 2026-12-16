@@ -19,6 +19,26 @@ _Nothing pending._
 
 ---
 
+## [1.5.0] — 2026-12-15
+
+### Added
+- `!!!` **Smart Mixes (Taste Engine v2)** — new recommendation core with Your Mix, Daily Mixes (one per taste cluster), Discover Weekly, On Repeat, Rediscover, New Arrivals and a cold-start "Library Hits". Each track gets a per-user like estimate from completions, early and late skips, favourites and dislikes, plus album, artist, similar-artist and genre priors for unheard music. Picks use Thompson sampling with a separate recency-fatigue factor, slot-based mixing (familiar, deep, explore, rediscover, fresh) and artist and album caps. Mixes rebuild on schedule and are pushed to Jellyfin as stable playlists.
+- `!!!` **Android Auto, rebuilt** — browse tabs For You, Recent, Artists and Playlists. Every tile is one tap to play. Voice search ("play …") and car search are supported. Music starts automatically on connect: it resumes the last queue if it is under 12 hours old, otherwise it plays a fresh Your Mix. Artwork uses signed URLs so the car can load it.
+- `!!` **Android "For You" home** — quick-pick grid, mixes with mosaic covers, Jump back in, New in your library, artist radio bubbles and playlists. Refreshes itself, so no manual sync is needed.
+- `!!` **Playback reporting from the app** — the Android app now reports start, progress and stop to Jellyfin, so app and car listening feeds taste learning and skip detection. Each report is tagged with the mix or radio that started it.
+- `!!` **Smart Mixes page** in the web UI with per-user mix previews, a "Rebuild now" button and variety and discovery health stats.
+- `~~` **Deezer enrichment** — a daily job pulls similar artists and per-artist top tracks from Deezer's free, keyless API. These fill the similarity graph and track-popularity gaps without Last.fm.
+- `~~` **Artist and track radio** endpoints (`/api/mixes/radio`, `/api/mobile/radio`).
+- `~~` **Mobile home API** (`/api/mobile/home`, mix, album and radio track lists, voice resolution, playback proxy).
+
+### Changed
+- `!!` **Template playlists are now taste-ordered**: once a template has filtered its candidates, tracks are sampled by how much you're likely to enjoy them right now instead of uniformly at random.
+- `~~` Jellyfin webhook events carry the JellyDJ context (which mix or radio started the track), so self-served plays are weighted less and stop the feedback loop.
+- `~~` The mobile app refreshes expired access tokens automatically (fixes 15-minute logouts and empty Android Auto screens). "Remember me" is now on by default.
+- Mobile API base URLs respect `X-Forwarded-Proto` behind a reverse proxy.
+
+---
+
 ## [1.4.0] — 2026-04-18
 
 ### Added

@@ -156,6 +156,8 @@ NEW_COLUMNS: list[tuple[str, str, str, str]] = [
     ("automation_settings", "last_audio_analysis",           "DATETIME", "NULL"),
     # remember-me: long-lived refresh tokens (30 days vs 8 hours)
     ("refresh_tokens", "long_session", "BOOLEAN", "0"),
+    # v14: Taste Engine — Smart Mixes pushed to Jellyfin as playlists
+    ("automation_settings", "smart_mix_push_enabled", "BOOLEAN", "1"),
 ]
 
 

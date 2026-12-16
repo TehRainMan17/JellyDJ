@@ -248,6 +248,25 @@ def _build_score_map(item_ids: set[str], user_id: str, db: Session, jitter_pct: 
     return result
 
 
+def _taste_order(item_ids: set[str], user_id: str, db: Session,
+                 rng: Optional[random.Random] = None) -> list[str]:
+    """Order ids by taste-weighted sampling; falls back to a shuffle on error."""
+    ids = list(item_ids)
+    rng = rng or random.Random()
+    try:
+        from services.taste.model import get_model
+        from services.taste.selection import weighted_order
+        model = get_model(db, user_id)
+        known = [model.tracks[i] for i in ids if i in model.tracks]
+        unknown = [i for i in ids if i not in model.tracks]
+        rng.shuffle(unknown)
+        return [t.item_id for t in weighted_order(known, rng)] + unknown
+    except Exception as exc:
+        log.warning("Taste ordering unavailable (%s) — falling back to shuffle", exc)
+        rng.shuffle(ids)
+        return ids
+
+
 # ── Core engine ───────────────────────────────────────────────────────────────
 
 async def generate_from_template(
@@ -375,12 +394,13 @@ async def generate_from_template(
                     before_xblock, len(fresh_ids),
                 )
 
-        # Shuffle the qualifying pool so all candidates have equal selection
-        # probability regardless of final_score.  Viability is determined by the
-        # filter tree; random ordering ensures familiar artists don't crowd out
-        # strangers and that each generation produces a varied result.
-        sorted_ids = list(fresh_ids)
-        random.shuffle(sorted_ids)
+        # Taste Engine v2: order the qualifying pool by a Thompson sample of
+        # the user's predicted enjoyment × fatigue.  The filter tree still
+        # decides *viability*; within it, tracks the user is likely to love
+        # (and hasn't worn out this week) win more often, while sampling keeps
+        # consecutive generations varied.  Previously this was a uniform
+        # shuffle, which picked at random from pools of 1,000+ tied tracks.
+        sorted_ids = _taste_order(fresh_ids, user_id, db)
 
         # Compute target count for this chain proportional to its weight
         normalised_w  = block.weight / weight_sum

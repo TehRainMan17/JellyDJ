@@ -16,7 +16,7 @@ import java.util.concurrent.ExecutionException
 
 interface PlayerController {
     suspend fun playNow(track: Track)
-    suspend fun playQueue(tracks: List<Track>, startIndex: Int)
+    suspend fun playQueue(tracks: List<Track>, startIndex: Int, context: String? = null)
 }
 
 class JellyDjPlayerController(context: Context) : PlayerController {
@@ -53,26 +53,12 @@ class JellyDjPlayerController(context: Context) : PlayerController {
         playQueue(listOf(track), 0)
     }
 
-    override suspend fun playQueue(tracks: List<Track>, startIndex: Int) {
+    override suspend fun playQueue(tracks: List<Track>, startIndex: Int, context: String?) {
         if (tracks.isEmpty()) return
 
         val mediaItems = tracks
             .filter { it.streamUrl.isNotBlank() }
-            .map { track ->
-                MediaItem.Builder()
-                    .setMediaId(track.id)
-                    .setUri(track.streamUrl)
-                    .setMediaMetadata(
-                        androidx.media3.common.MediaMetadata.Builder()
-                            .setTitle(track.title)
-                            .setArtist(track.artist)
-                            .setAlbumTitle(track.album)
-                            .setIsPlayable(true)
-                            .setArtworkUri(track.imageUrl?.let { Uri.parse(it) })
-                            .build()
-                    )
-                    .build()
-            }
+            .map { it.toPlayableMediaItem(context) }
         if (mediaItems.isEmpty()) {
             Log.e(TAG, "Playback skipped because all tracks had blank stream URLs.")
             return

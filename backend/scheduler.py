@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -461,6 +461,15 @@ async def _run_user_playlist_autopush():
                     skipped += 1
                     continue
 
+                # Taste Engine: remember what we served so plays of it are
+                # discounted (stops the playlist from reinforcing itself).
+                try:
+                    from services.taste.mixes import log_exposure
+                    log_exposure(db, playlist.owner_user_id, track_ids,
+                                 f"template:{playlist.template_id}")
+                except Exception as _exc:
+                    log.debug("exposure log failed: %s", _exc)
+
                 # Stamp last_generated_at — this is the clock that drives the next push
                 push_time = datetime.utcnow()
                 playlist.last_generated_at = push_time
@@ -507,6 +516,70 @@ async def _run_user_playlist_autopush():
 
     except Exception as exc:
         log.error("UserPlaylist autopush job crashed: %s", exc, exc_info=True)
+    finally:
+        db.close()
+
+
+# ── Taste Engine v2: Smart Mixes ─────────────────────────────────────────────
+
+SMART_MIX_JOB_ID = "smart_mixes"
+_smart_mix_last_prune: datetime | None = None
+
+
+async def _run_smart_mixes(force: bool = False, only_user: str | None = None):
+    """
+    Regenerate any Smart Mix whose refresh interval has passed, for every
+    activated user, then (optionally) push changed mixes to Jellyfin.
+    Runs every 20 minutes; each mix has its own cadence (see mixes.REFRESH_HOURS).
+    """
+    global _smart_mix_last_prune
+    from database import SessionLocal
+    from models import ManagedUser, AutomationSettings
+    from services.taste.mixes import refresh_user, prune_exposures
+    from services.taste.push import push_user_mixes
+
+    db = SessionLocal()
+    try:
+        settings = db.query(AutomationSettings).first()
+        push_enabled = True if settings is None else bool(
+            getattr(settings, "smart_mix_push_enabled", True) in (True, 1, None))
+        users = db.query(ManagedUser).filter_by(has_activated=True).all()
+        for u in users:
+            if only_user and u.jellyfin_user_id != only_user:
+                continue
+            try:
+                built = refresh_user(db, u.jellyfin_user_id, force=force)
+                if built:
+                    log.info("Smart mixes for %s: rebuilt %s", u.username, ", ".join(built))
+                if push_enabled:
+                    await push_user_mixes(db, u.jellyfin_user_id)
+            except Exception as exc:
+                log.error("Smart mix refresh failed for %s: %s", u.username, exc, exc_info=True)
+                db.rollback()
+        now = datetime.utcnow()
+        if _smart_mix_last_prune is None or now - _smart_mix_last_prune > timedelta(days=1):
+            prune_exposures(db)
+            _smart_mix_last_prune = now
+    finally:
+        db.close()
+
+
+def _job_smart_mixes():
+    asyncio.run(_run_smart_mixes())
+
+
+DEEZER_JOB_ID = "deezer_enrichment"
+
+
+def _job_deezer_enrichment():
+    """Daily: free Deezer similar-artist + popularity data (no API key)."""
+    from database import SessionLocal
+    from services.deezer import enrich
+    db = SessionLocal()
+    try:
+        enrich(db, max_artists=200)
+    except Exception as exc:
+        log.error("Deezer enrichment failed: %s", exc, exc_info=True)
     finally:
         db.close()
 
@@ -652,6 +725,25 @@ def start_scheduler(db_session_factory):
         id="stale_job_watchdog",
         replace_existing=True,
         name="Stale-job watchdog",
+    )
+
+    # Taste Engine v2 — Smart Mixes (each mix has its own cadence internally)
+    scheduler.add_job(
+        _job_smart_mixes,
+        trigger=IntervalTrigger(minutes=20, start_date=datetime.now(timezone.utc) + timedelta(minutes=2)),
+        id=SMART_MIX_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=600,
+        name="Smart mixes",
+    )
+
+    scheduler.add_job(
+        _job_deezer_enrichment,
+        trigger=IntervalTrigger(hours=24, start_date=datetime.now(timezone.utc) + timedelta(minutes=10)),
+        id=DEEZER_JOB_ID,
+        replace_existing=True,
+        misfire_grace_time=3600,
+        name="Deezer similarity + popularity",
     )
 
     scheduler.start()

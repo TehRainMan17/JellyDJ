@@ -157,6 +157,55 @@ data class FullCatalogDto(
     val albums: List<CatalogAlbumEntryDto>
 )
 
+// ── Mobile API v2 (home, Smart Mixes, radio, playback reporting) ─────────────
+
+data class HomeMixDto(
+    val key: String,
+    val kind: String,
+    val title: String,
+    val subtitle: String,
+    val track_count: Int,
+    val cover_urls: List<String> = emptyList()
+)
+
+data class HomeAlbumDto(
+    val id: String,
+    val name: String,
+    val artist: String,
+    val year: Int? = null,
+    val track_count: Int,
+    val image_url: String? = null
+)
+
+data class HomeArtistDto(val name: String, val image_url: String? = null)
+
+data class HomePlaylistDto(
+    val id: String,
+    val name: String,
+    val track_count: Int,
+    val image_url: String? = null
+)
+
+data class HomeDto(
+    val mixes: List<HomeMixDto> = emptyList(),
+    val recently_added: List<HomeAlbumDto> = emptyList(),
+    val jump_back_in: List<HomeAlbumDto> = emptyList(),
+    val top_artists: List<HomeArtistDto> = emptyList(),
+    val playlists: List<HomePlaylistDto> = emptyList()
+)
+
+data class VoiceResultDto(val title: String, val tracks: List<MobileTrackDto>)
+
+data class PlaybackReportDto(
+    val item_id: String,
+    val position_ms: Long = 0,
+    val is_paused: Boolean = false,
+    val context: String? = null,
+    val play_session_id: String? = null
+)
+
+data class OkDto(val ok: Boolean = false)
+
 interface JellyDjApi {
     @GET("api/health")
     suspend fun health(): HealthResponse
@@ -257,4 +306,31 @@ interface JellyDjApi {
 
     @GET("api/mobile/catalog/full")
     suspend fun catalogFull(): FullCatalogDto
+    @GET("api/mobile/home")
+    suspend fun home(): HomeDto
+
+    @GET("api/mobile/mixes/{key}/tracks")
+    suspend fun mixTracks(@Path("key") key: String): List<MobileTrackDto>
+
+    @GET("api/mobile/radio")
+    suspend fun radio(
+        @Query("artist") artist: String? = null,
+        @Query("item_id") itemId: String? = null,
+        @Query("size") size: Int = 50
+    ): List<MobileTrackDto>
+
+    @GET("api/mobile/albums/{albumId}/tracks")
+    suspend fun albumTracks(@Path("albumId") albumId: String): List<MobileTrackDto>
+
+    @GET("api/mobile/voice")
+    suspend fun voice(@Query("q") query: String): VoiceResultDto
+
+    @POST("api/mobile/playback/start")
+    suspend fun playbackStart(@Body body: PlaybackReportDto): OkDto
+
+    @POST("api/mobile/playback/progress")
+    suspend fun playbackProgress(@Body body: PlaybackReportDto): OkDto
+
+    @POST("api/mobile/playback/stop")
+    suspend fun playbackStop(@Body body: PlaybackReportDto): OkDto
 }

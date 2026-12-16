@@ -423,6 +423,8 @@ class AutomationSettings(Base):
     audio_analysis_enabled        = Column(Boolean, default=True)
     audio_analysis_interval_hours = Column(Integer, nullable=False, default=24)
     last_audio_analysis           = Column(DateTime, nullable=True)
+    # v14: Taste Engine — push Smart Mixes to Jellyfin as playlists
+    smart_mix_push_enabled        = Column(Boolean, default=True)
 
 
 class MediaLibraryPath(Base):
@@ -928,3 +930,50 @@ class AlbumCatalogEntry(Base):
     track_count       = Column(Integer, default=0)
     avg_popularity    = Column(Float, nullable=True)
     updated_at        = Column(DateTime, nullable=True)
+
+
+# ── Taste Engine v2: Smart Mixes + exposure log ──────────────────────────────
+
+class SmartMix(Base):
+    """
+    A generated, per-user mix (Your Mix, Daily Mix N, Discover Weekly, ...).
+
+    Rebuilt on a schedule by services/taste/mixes.py.  item_ids is the ordered
+    track list (JSON).  cover_item_ids holds up to four track IDs whose album
+    art the clients tile into a mosaic cover.
+    """
+    __tablename__ = "smart_mixes"
+    id                   = Column(Integer, primary_key=True, index=True)
+    user_id              = Column(String, nullable=False, index=True)
+    mix_key              = Column(String, nullable=False)          # e.g. "your_mix", "daily_1"
+    kind                 = Column(String, nullable=False, default="")
+    title                = Column(String, nullable=False, default="")
+    subtitle             = Column(String, nullable=False, default="")
+    description          = Column(Text, nullable=True)
+    item_ids             = Column(Text, nullable=False, default="[]")
+    cover_item_ids       = Column(Text, nullable=False, default="[]")
+    position             = Column(Integer, nullable=False, default=0)
+    generated_at         = Column(DateTime, nullable=True)
+    jellyfin_playlist_id = Column(String, nullable=True)
+    pushed_at            = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_smart_mixes_user_key", "user_id", "mix_key", unique=True),
+    )
+
+
+class MixExposure(Base):
+    """
+    One row per track JellyDJ surfaced to a user (in a Smart Mix or a pushed
+    template playlist).  Used to:
+      * discount plays of tracks JellyDJ itself served (breaks self-reinforcement)
+      * add a light "seen recently" fatigue across mixes
+      * measure catalogue coverage / echo-chamber health
+    """
+    __tablename__ = "mix_exposures"
+    id               = Column(Integer, primary_key=True, index=True)
+    user_id          = Column(String, nullable=False, index=True)
+    jellyfin_item_id = Column(String, nullable=False, index=True)
+    mix_key          = Column(String, nullable=False, default="")
+    slot             = Column(String, nullable=True)   # familiar | deep | explore | rediscover | fresh
+    exposed_at       = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)

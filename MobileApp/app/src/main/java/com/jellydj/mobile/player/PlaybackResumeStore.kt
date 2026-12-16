@@ -26,6 +26,7 @@ class PlaybackResumeStore(context: Context) {
             .putString(KEY_ITEMS, array.toString())
             .putInt(KEY_INDEX, index)
             .putLong(KEY_POSITION_MS, positionMs)
+            .putLong(KEY_SAVED_AT, System.currentTimeMillis())
             .apply()
     }
 
@@ -61,7 +62,8 @@ class PlaybackResumeStore(context: Context) {
             if (items.isEmpty()) return null
 
             val safeIndex = index.coerceIn(0, items.lastIndex)
-            ResumeState(items = items, index = safeIndex, positionMs = positionMs)
+            ResumeState(items = items, index = safeIndex, positionMs = positionMs,
+                savedAtMs = prefs.getLong(KEY_SAVED_AT, 0L))
         } catch (e: Exception) {
             // Corrupt data would crash-loop the service — clear it and return null.
             android.util.Log.w("PlaybackResumeStore", "Corrupt resume state, clearing: ${e.message}")
@@ -73,7 +75,8 @@ class PlaybackResumeStore(context: Context) {
     data class ResumeState(
         val items: List<MediaItem>,
         val index: Int,
-        val positionMs: Long
+        val positionMs: Long,
+        val savedAtMs: Long = 0L
     )
 
     companion object {
@@ -81,5 +84,6 @@ class PlaybackResumeStore(context: Context) {
         private const val KEY_ITEMS = "items"
         private const val KEY_INDEX = "index"
         private const val KEY_POSITION_MS = "position_ms"
+        private const val KEY_SAVED_AT = "saved_at"
     }
 }

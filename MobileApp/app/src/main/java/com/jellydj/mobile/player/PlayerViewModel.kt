@@ -182,9 +182,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun playQueue(tracks: List<Track>, startIndex: Int) {
+    fun playQueue(tracks: List<Track>, startIndex: Int, context: String? = PlayContext.LIBRARY) {
         val mc = controller ?: return
-        val items = tracks.filter { it.streamUrl.isNotBlank() }.map { it.toMediaItem() }
+        val items = tracks.filter { it.streamUrl.isNotBlank() }.map { it.toPlayableMediaItem(context) }
         if (items.isEmpty()) return
         val idx = startIndex.coerceIn(0, items.lastIndex)
         mc.stop()
@@ -204,16 +204,4 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
-internal fun Track.toMediaItem(): MediaItem = MediaItem.Builder()
-    .setMediaId(id)
-    .setUri(streamUrl)
-    .setMediaMetadata(
-        MediaMetadata.Builder()
-            .setTitle(title)
-            .setArtist(artist)
-            .setAlbumTitle(album)
-            .setIsPlayable(true)
-            .setArtworkUri(imageUrl?.let { Uri.parse(it) })
-            .build()
-    )
-    .build()
+internal fun Track.toMediaItem(): MediaItem = toPlayableMediaItem(PlayContext.LIBRARY)

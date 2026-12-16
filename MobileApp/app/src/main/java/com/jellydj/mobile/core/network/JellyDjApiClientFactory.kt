@@ -64,6 +64,7 @@ object JellyDjApiClientFactory {
         }
 
         val builder = OkHttpClient.Builder()
+            .authenticator(TokenAuthenticator(sessionStore) { resolveBaseUrl(sessionStore) })
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
@@ -77,6 +78,13 @@ object JellyDjApiClientFactory {
         }
 
         return builder.build()
+    }
+
+    /** The configured server root (scheme://host[:port][/path]/), or null if unset/invalid. */
+    fun resolveBaseUrl(sessionStore: SessionStore): okhttp3.HttpUrl? {
+        val configured = sessionStore.readServerBaseUrl().orEmpty().ifBlank { BuildConfig.MOBILE_API_BASE_URL }
+        val normalized = if (schemePrefix.containsMatchIn(configured)) configured else "https://$configured"
+        return normalized.trimEnd('/').plus('/').toHttpUrlOrNull()
     }
 
     fun create(sessionStore: SessionStore): JellyDjApi = create(createClient(sessionStore))

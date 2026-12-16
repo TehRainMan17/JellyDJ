@@ -408,7 +408,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="JellyDJ",
-    version="1.2.0",
+    version="1.5.0",
     description="Self-hosted music recommendation engine for Jellyfin",
     lifespan=lifespan,
 )
@@ -433,6 +433,9 @@ app.add_middleware(
 )
 
 # Mount all routers — each module owns its own URL prefix
+from routers.mobile_home import router as mobile_home_router  # noqa: E402
+from routers.mixes import router as mixes_router  # noqa: E402
+
 app.include_router(connections.router)     # /api/connections   — Jellyfin + Lidarr credentials
 app.include_router(external_apis.router)  # /api/external-apis — Spotify, Last.fm, MusicBrainz
 app.include_router(indexer.router)        # /api/indexer        — play history sync + library scan
@@ -454,6 +457,8 @@ app.include_router(playlist_import_router)     # /api/import             — ext
 app.include_router(youtube_rip_router)         # /api/import/youtube-rip — YouTube audio → MP3 → Jellyfin
 app.include_router(audio_analysis_router)      # /api/audio-analysis    — media paths, stats, key list
 app.include_router(debug_aa_router)            # /api/debug             — Android Auto telemetry sink
+app.include_router(mobile_home_router)         # /api/mobile (v2)       — home, mixes, radio, playback, signed art
+app.include_router(mixes_router)               # /api/mixes             — Taste Engine v2 Smart Mixes
 
 
 @app.get("/api/health")
@@ -463,7 +468,7 @@ async def health_check():
     Returns 200 as soon as the app is running — no DB or external calls.
     The frontend container waits for this to pass before starting.
     """
-    return {"status": "ok", "service": "JellyDJ", "version": "1.2.0"}
+    return {"status": "ok", "service": "JellyDJ", "version": "1.5.0"}
 
 
 def _backfill_top_album_cache():

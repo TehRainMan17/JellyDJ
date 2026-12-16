@@ -159,6 +159,8 @@ This is early days on this project and, as such, large portions are unfinished, 
 | | Feature | Description |
 |---|---|---|
 | 🧠 | **Per-User Taste Profiles** | Affinity scores built from play counts, recency, skips, favorites, and replay signals — per person |
+| ✨ | **Smart Mixes** | Spotify-style *Your Mix*, *Daily Mixes* (one per taste cluster), *Discover Weekly*, *On Repeat*, *Rediscover* and *New Arrivals* — rebuilt automatically and pushed to Jellyfin. Driven by the Taste Engine: it learns from what you actually finish vs. skip, rotates tracks so you don't hear the same 50 songs forever, and keeps a steady trickle of new-to-you picks |
+| 🚗 | **Android app + Android Auto** | Native player with a *For You* home, one-tap mixes, artist radio and voice search ("play Fleetwood Mac"). In the car it starts playing the moment you connect — no manual sync, ever. Every play and skip feeds back into your mixes |
 | 📋 | **Smart Playlists** | *For You*, *New For You*, *Most Played*, *Recently Played* — auto-generated directly in Jellyfin |
 | 🎛️ | **Playlist Customization** | Full block-based playlist editor — mix and chain scoring signals with fine-grained controls |
 | 🔭 | **Discovery Queue** | New artist and album recommendations ranked by affinity + novelty, ready to approve or reject |
@@ -167,7 +169,7 @@ This is early days on this project and, as such, large portions are unfinished, 
 | 📡 | **Webhook Scoring** | Jellyfin playback events update taste profiles in real time — skips count against bad recs |
 | 📊 | **Insights** | Full score breakdowns, genre affinities, top artists, skip analysis, and listening stats per user |
 | 🌌 | **Music Universe Map** | Interactive zoom-driven graph of your taste — genres, artists, connections, skip signals, drift, and track orbits |
-| 🎸 | **Multi-Source Enrichment** | Spotify, Last.fm, MusicBrainz, Billboard — layered signals, no single point of failure |
+| 🎸 | **Multi-Source Enrichment** | Spotify, Last.fm, Deezer, MusicBrainz, Billboard — layered signals, no single point of failure. Deezer similar-artist and popularity data needs no API key |
 | 📥 | **Playlist Import** | Import any Spotify, Tidal, or YouTube Music playlist — JellyDJ matches tracks to your library and flags missing ones for Lidarr |
 | 🎵 | **YouTube Rip** | Rip any song straight to a managed folder, with matched metadata and album artwork — one click from the browser extension or the JellyDJ UI |
 | 🎛️ | **Audio Analysis** | Tracks are analyzed for BPM, Key, Loudness, Beat Clarity, Time Signature, and Acousticness so you can create that perfect dancing or jogging playlist with powerful new filters |
@@ -285,6 +287,27 @@ The Universe Map is an interactive force-directed graph of your personal music t
 ### Track moons (zoomed in, artist selected)
 
 Each moon represents one of the artist's top tracks. A red arc around the moon indicates skip penalty for that specific track. A `↺` sparkle means replay boost is active. Favourite tracks glow gold.
+
+---
+
+## ✨ Smart Mixes &amp; the Taste Engine
+
+Smart Mixes live under **Smart Mixes** in the sidebar, in Jellyfin as playlists (e.g. *Daily Mix 1 - Ray*), and on the **For You** screen of the Android app and Android Auto.
+
+| Mix | Refreshes | What it is |
+|---|---|---|
+| **Your Mix** | every 4 hours | Your favourites, deep cuts, things you haven't played in a while, and a few new-to-you tracks |
+| **Daily Mix 1–4** | daily | One mix per "side" of your taste (found by clustering the artists you play together) |
+| **Discover Weekly** | Mondays | Unheard tracks from your library, by artists similar to ones you love |
+| **On Repeat** | daily | What you've been playing most lately |
+| **Rediscover** | daily | Songs you loved but haven't played in months |
+| **New Arrivals** | daily | Recently added music, best matches first |
+
+**How it picks tracks.** Every track has a "how much do you like this" estimate built from what you *finish*, *skip early*, *skip late*, favourite or dislike. Tracks you've never heard borrow an estimate from their album, artist, similar artists and genres. Picks are sampled from those estimates (so uncertain tracks get a fair chance instead of being ignored), then a separate **fatigue** factor keeps tracks you played heavily this week out of rotation for a while. Plays started by JellyDJ itself count for a bit less than plays you chose, so mixes don't reinforce themselves into a 50-song loop.
+
+**Variety check.** The Smart Mixes page shows how many different tracks were served recently, how many got played, the skip rate, and how many new-to-you tracks you finished, so you can see whether things are improving.
+
+**Settings.** Pushing mixes to Jellyfin can be turned off with `smart_mix_push_enabled` in automation settings. *Rebuild now* on the Smart Mixes page forces a refresh.
 
 ---
 

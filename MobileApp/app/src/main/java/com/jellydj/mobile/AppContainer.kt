@@ -39,7 +39,7 @@ class AppContainer(
     // Both paths need the auth interceptor so the JWT is added to every request.
     val okHttpClient: OkHttpClient = JellyDjApiClientFactory.createClient(sessionStore)
 
-    private val api: JellyDjApi = JellyDjApiClientFactory.create(okHttpClient)
+    val api: JellyDjApi = JellyDjApiClientFactory.create(okHttpClient)
 
     // OkHttp-backed data source for ExoPlayer. Stream URLs no longer contain Jellyfin
     // tokens; the JWT is added by the auth interceptor in okHttpClient instead.
@@ -85,4 +85,5 @@ class AppContainer(
     val socialRepository: SocialRepository = FakeSocialRepository()
     val vibeRepository: VibeRepository = FakeVibeRepository()
     val playerController: PlayerController = JellyDjPlayerController(context)
+    val homeRepository = com.jellydj.mobile.home.HomeRepository(context, api, sessionStore)
 }

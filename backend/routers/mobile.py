@@ -180,7 +180,11 @@ def _try_active_jellyfin_user_token(user_id: str, db: Session) -> Optional[str]:
 
 
 def _jellydj_base_url(request: Request) -> str:
-    return str(request.base_url).rstrip("/")
+    base = str(request.base_url).rstrip("/")
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if proto in ("http", "https") and base.startswith(("http://", "https://")):
+        base = proto + base[base.index("://"):]
+    return base
 
 
 def _stream_url_for_item(jellydj_base: str, item_id: str) -> str:

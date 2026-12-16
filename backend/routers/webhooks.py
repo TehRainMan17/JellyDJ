@@ -240,7 +240,18 @@ def _parse_body(body: dict) -> Optional[dict]:
         "played_to_completion":   bool(body.get("PlayedToCompletion") or False),
         "is_automated":           bool(body.get("IsAutomated") or False),
         "is_favorite":            False,   # filled in by callers if needed
+        # Set when the JellyDJ app registered why this track is playing
+        # (e.g. "jellydj:mix:your_mix") — see services/playback_context.py.
+        "source_context":         _lookup_context(user_id, item_id),
     }
+
+
+def _lookup_context(user_id: str, item_id: str) -> Optional[str]:
+    try:
+        from services.playback_context import get_context
+        return get_context(user_id, item_id)
+    except Exception:
+        return None
 
 
 def _is_managed(user_id: str, db: Session) -> bool:
