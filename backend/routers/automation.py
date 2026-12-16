@@ -841,7 +841,8 @@ async def _run_auto_download(bypass_cooldown: bool = False, update_timestamp: bo
             except Exception as e:
                 log.error(f"  ✗ Exception for '{candidate.artist_name}': {e}")
                 try:
-                    candidate.lidarr_response = str(e)[:500]
+                    from routers.discovery import _describe_error
+                    candidate.lidarr_response = _describe_error(e)[:500]
                     db.commit()
                 except Exception:
                     db.rollback()

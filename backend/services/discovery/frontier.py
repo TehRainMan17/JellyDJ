@@ -213,6 +213,34 @@ def refresh_catalogue(db: Session, name: str, deezer: Fetch,
     return len(albums)
 
 
+def non_album_kind(db: Session, name: str, title: str, deezer: Optional[Fetch] = None,
+                   sleep: Callable[[float], None] = time.sleep) -> Optional[str]:
+    """
+    "single" / "compile" when Deezer lists `title` by `name` only as that,
+    else None.  Fetches the artist's Deezer catalogue if it isn't cached yet
+    (one or two keyless requests), so the last check before a suggestion
+    enters the queue doesn't depend on the crawler having got there first.
+    """
+    from models import PopularityCache
+    from services.discovery.albums import _in_keys, non_album_keys
+    key = f"deezer:albums:{norm_artist(name)}"
+    row = db.query(PopularityCache).filter_by(cache_key=key).first()
+    if row is None and deezer is not None:
+        try:
+            refresh_catalogue(db, name, deezer, sleep)
+        except Exception as exc:
+            db.rollback()
+            log.info("Release-type check: Deezer catalogue for '%s' failed: %s", name, exc)
+        row = db.query(PopularityCache).filter_by(cache_key=key).first()
+    if row is None:
+        return None
+    try:
+        albums = (json.loads(row.payload) or {}).get("albums") or []
+    except Exception:
+        return None
+    return _in_keys(title, non_album_keys(albums))
+
+
 # ── Orchestration ────────────────────────────────────────────────────────────
 
 def explore(db: Session, user_ids: list[str], lastfm: Optional[Fetch] = None,

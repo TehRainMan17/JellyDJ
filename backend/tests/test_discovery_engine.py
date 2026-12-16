@@ -772,3 +772,95 @@ def test_existing_artist_missing_album_names_closest_titles():
     fake = FakeLidarr(existing=True)
     r = _send(fake, "Debut Live")
     assert r["ok"] is False and "Closest it has: Debut" in r["message"]
+
+
+@pytest.mark.parametrize("title,bad", [
+    ("All the Best", True), ("The Best", True), ("Number Ones", True), ("Fool's Gold", False),
+    ("The Platinum Collection", True), ("Private Dancer", False), ("Gold Dust Woman", False),
+    ("Best Day of My Life", False), ("Rumours", False),
+])
+def test_compilation_titles(title, bad):
+    from services.discovery.albums import is_bad_album
+    assert is_bad_album(title) is bad
+
+
+def test_non_album_keys_keeps_titles_deezer_also_lists_as_album():
+    from services.discovery.albums import non_album_keys, _in_keys
+    dz = [{"title": "The Subway", "record_type": "single"},
+          {"title": "Simply the Best", "record_type": "compile"},
+          {"title": "Private Dancer", "record_type": "album"},
+          {"title": "Private Dancer", "record_type": "single"},          # title-track single
+          {"title": "Private Dancer (30th Anniversary Edition)", "record_type": "compile"}]
+    keys = non_album_keys(dz)
+    assert _in_keys("The Subway", keys) == "single"
+    assert _in_keys("Simply The Best", keys) == "compile"
+    assert _in_keys("Private Dancer", keys) is None
+    assert _in_keys("Never Heard Of It", keys) is None
+
+
+def test_ranked_albums_drops_deezer_singles(db):
+    from services.discovery.albums import Catalog
+    db.add(PopularityCache(cache_key="discography:chappell roan", payload=json.dumps({"albums": [
+        {"name": "The Subway", "playcount": 900}, {"name": "The Rise and Fall of a Midwest Princess",
+                                                     "playcount": 800}]}),
+        expires_at=datetime.utcnow() + timedelta(days=3)))
+    db.add(PopularityCache(cache_key="deezer:albums:chappell roan", payload=json.dumps({"albums": [
+        {"title": "The Subway", "record_type": "single"},
+        {"title": "The Rise and Fall of a Midwest Princess", "record_type": "album"}]}),
+        expires_at=datetime.utcnow() + timedelta(days=3)))
+    db.commit()
+    titles = [p.title for p in Catalog(db).ranked_albums("Chappell Roan")]
+    assert titles == ["The Rise and Fall of a Midwest Princess"]
+
+
+def test_non_album_kind_fetches_missing_catalogue(db):
+    from services.discovery.frontier import non_album_kind
+    calls = []
+    def deezer(path, params):
+        calls.append(path)
+        if path == "/search/artist":
+            return {"data": [{"id": 5, "name": "Chappell Roan"}]}
+        return {"data": [{"title": "The Subway", "record_type": "single"}]}
+    assert non_album_kind(db, "Chappell Roan", "The Subway", deezer, sleep=lambda s: None) == "single"
+    assert non_album_kind(db, "Chappell Roan", "The Subway", deezer, sleep=lambda s: None) == "single"
+    assert calls == ["/search/artist", "/artist/5/albums"]           # cached after the first
+
+
+def test_populate_skips_singles(db, monkeypatch):
+    from routers import discovery as D
+    _seed_world(db)
+    single = E.DiscoveryRec(artist_name="Newbie", album_name="Hit Single", release_year=None,
+                            popularity_score=95, image_url=None, why="x", source_artist="Alpha",
+                            source_affinity=90, lane="gap", evidence={})
+    album = E.DiscoveryRec(artist_name="Newbie", album_name="Real Album", release_year=None,
+                           popularity_score=80, image_url=None, why="y", source_artist="Alpha",
+                           source_affinity=90, lane="gap", evidence={})
+    monkeypatch.setattr(E, "recommend", lambda *a, **k: [single, album])
+    monkeypatch.setattr(D, "_release_kind", lambda a, t: "single" if t == "Hit Single" else None)
+    asyncio.run(D._populate_queue_for_user(USER, db, limit=2))
+    names = {i.album_name for i in db.query(DiscoveryQueueItem).filter_by(status="pending")}
+    assert "Hit Single" not in names and "Real Album" in names
+
+
+def test_timeout_error_is_never_blank():
+    from routers.discovery import _describe_error
+    assert str(httpx.ReadTimeout("")) == ""
+    assert "didn't answer in time" in _describe_error(httpx.ReadTimeout(""))
+    assert _describe_error(ValueError()) == "ValueError"
+
+
+@pytest.fixture(autouse=True)
+def _no_deezer_in_populate(monkeypatch):
+    """Populate's release-type check would call Deezer; keep tests offline."""
+    from routers import discovery as D
+    monkeypatch.setattr(D, "_release_kind", lambda a, t: None)
+
+
+def test_existing_artist_hidden_release_type_is_explained():
+    fake = FakeLidarr(existing=True)
+    fake.catalogue.append({"title": "All the Best", "albumType": "Album",
+                           "secondaryTypes": [{"id": 1, "name": "Compilation"}],
+                           "foreignAlbumId": "fa-99"})
+    r = _send(fake, "All the Best")
+    assert r["ok"] is False and "Compilation" in r["message"] and "metadata profile" in r["message"]
+    assert "AlbumSearch" not in fake.commands()

@@ -32,6 +32,9 @@ from services.taste.model import norm_artist
 FRESH_DAYS = 120
 
 _BAD_ALBUM = re.compile(
+    r"^(all )?the best\b|\bnumber ones\b|\b#1'?s\b|\bthe hits\b|\bhits (19|20)\d\d\b|"
+    r"\bretrospective\b|\bselected works\b|"
+    r"\bthe complete\b|\bcomplete (recordings|albums|works)\b|\bbox set\b|\byears\b.*\b(19|20)\d\d\b|"
     r"\b(greatest hits|best of|the very best|collection|essentials?|anthology|"
     r"ultimate|definitive|singles|hits|unplugged|in concert|remix(es)?|remixed|"
     r"karaoke|instrumentals?|tribute|covers|rarities|b-sides|playlist|christmas|holiday)\b"
@@ -110,7 +113,9 @@ class Catalog:
         out: list[AlbumPick] = []
         disco = self._first("discography:", name, akey)
         if disco:
-            albums = [a for a in disco.get("albums") or [] if not is_bad_album(a.get("name", ""))]
+            not_albums = non_album_keys(self.deezer_albums(name))
+            albums = [a for a in disco.get("albums") or []
+                      if not is_bad_album(a.get("name", "")) and not _in_keys(a.get("name", ""), not_albums)]
             # Prefer raw playcount when the crawler stored it; else the log score.
             def _pc(a: dict) -> float:
                 if a.get("playcount"):
@@ -138,6 +143,30 @@ class Catalog:
     def deezer_albums(self, name: str) -> list[dict]:
         d = self._get(f"deezer:albums:{norm_artist(name)}")
         return (d or {}).get("albums") or []
+
+
+
+def non_album_keys(deezer_albums: list[dict]) -> dict[str, str]:
+    """
+    album_key → Deezer type, for titles Deezer lists ONLY as a single or a
+    compilation.  Last.fm's "top albums" mixes singles in ("The Subway"); a
+    title Deezer also lists as an album/EP (a single named after its album,
+    or a deluxe reissue) is kept.
+    """
+    from services.discovery.ownership import album_key
+    kinds: dict[str, set[str]] = {}
+    for a in deezer_albums or []:
+        k = album_key(a.get("title") or "")
+        if k:
+            kinds.setdefault(k, set()).add((a.get("record_type") or "album").lower())
+    return {k: sorted(t)[0] for k, t in kinds.items() if not (t & {"album", "ep"})}
+
+
+def _in_keys(title: str, keys: dict[str, str]) -> Optional[str]:
+    if not keys:
+        return None
+    from services.discovery.ownership import album_key
+    return keys.get(album_key(title))
 
 
 Owns = Callable[[str], bool]     # album title → already in the library?

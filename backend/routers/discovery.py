@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta
+import asyncio
 from typing import Optional
 
 import httpx
@@ -41,6 +42,16 @@ def _get_lidarr_creds(db: Session) -> tuple[str, str]:
     if not row or not row.base_url or not row.api_key_encrypted:
         raise RuntimeError("Lidarr not configured")
     return row.base_url.rstrip("/"), decrypt(row.api_key_encrypted)
+
+
+def _describe_error(e: Exception) -> str:
+    """Never an empty message: httpx timeouts stringify to ''."""
+    if isinstance(e, httpx.TimeoutException):
+        return ("Lidarr didn't answer in time. Its artist/album search goes through Lidarr's online "
+                "metadata server, which is sometimes slow. Try again in a minute.")
+    if isinstance(e, httpx.ConnectError):
+        return f"Couldn't connect to Lidarr: {e or 'connection refused'}"
+    return str(e) or type(e).__name__
 
 
 _WHAT = {"/api/v1/artist/lookup": "artist lookup", "/api/v1/album/lookup": "album lookup",
@@ -162,6 +173,19 @@ async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_
                 if match:
                     break
         if match is None:
+            hidden = None
+            try:
+                hidden = pick_lookup_album(await _get("/api/v1/album/lookup", term=f"{shown} {album_name}"),
+                                           existing.get("foreignArtistId"), album_name)
+            except Exception:
+                pass
+            if hidden:
+                kinds = [t.get("name") if isinstance(t, dict) else str(t)
+                         for t in (hidden.get("secondaryTypes") or [])]
+                kind = ", ".join(k for k in kinds if k) or hidden.get("albumType") or "release"
+                return _fail(f"Lidarr knows '{hidden.get('title', album_name)}' ({kind}), but the "
+                             f"metadata profile on '{shown}' hides that release type, so it can't be "
+                             f"requested. Allow '{kind}' in that metadata profile, or skip this one.")
             near = closest_titles(albums, album_name)
             log.info(f"  No strict match for '{album_name}'; closest: {near}")
             return _fail(f"'{shown}' is already in Lidarr, but Lidarr lists no album called "
@@ -202,6 +226,21 @@ OWNED_TRACK_SHARE = 0.6
 
 
 # ── Queue population ──────────────────────────────────────────────────────────
+
+def _release_kind(artist: str, album: str) -> Optional[str]:
+    """Own session: runs in a worker thread."""
+    from database import SessionLocal
+    from services.deezer import _default_fetch
+    from services.discovery.frontier import non_album_kind
+    db = SessionLocal()
+    try:
+        return non_album_kind(db, artist, album, _default_fetch)
+    except Exception as exc:
+        log.info(f"  Release-type check failed for '{artist}' / '{album}': {exc}")
+        return None
+    finally:
+        db.close()
+
 
 async def _populate_queue_for_user(
     user_id: str,
@@ -371,6 +410,16 @@ async def _populate_queue_for_user(
             log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — already in Lidarr")
             excluded.add(dedup_key)
             continue
+
+        # A single or a compilation, not an album?  (Last.fm's "top albums"
+        # mixes them in; Lidarr's default metadata profile hides both, so they
+        # could never be requested anyway.)
+        if rec.album_name and getattr(rec, "lane", "") != "fresh":
+            kind = await asyncio.to_thread(_release_kind, rec.artist_name, rec.album_name)
+            if kind:
+                log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — Deezer lists it as a {kind}")
+                excluded.add(dedup_key)
+                continue
 
         # Also exclude by artist-level check from Lidarr if it's a missing_album rec:
         # if Lidarr already has this artist, we only skip missing_album recs that
@@ -754,7 +803,7 @@ async def send_to_lidarr(
     try:
         result = await _send_to_lidarr(item.artist_name, item.album_name, base_url, api_key)
     except Exception as e:
-        result = {"ok": False, "message": str(e)}
+        result = {"ok": False, "message": _describe_error(e)}
 
     item.lidarr_sent = result["ok"]
     item.lidarr_response = result["message"]

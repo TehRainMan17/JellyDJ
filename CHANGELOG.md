@@ -19,6 +19,16 @@ _Nothing pending._
 
 ---
 
+## [1.6.2] — 2026-12-16
+
+### Fixed
+- `!!!` **Discovery no longer suggests greatest-hits compilations** such as "All the Best". The title filter now also catches "All the Best", "The Best", "Number Ones", "#1s", "The Hits", "Retrospective", "Selected Works", "The Complete …" and box sets. Lidarr's default metadata profile hides compilations, so these suggestions could never be requested.
+- `!!!` **Discovery no longer suggests singles as albums** (e.g. Chappell Roan's "The Subway"). Last.fm's "top albums" includes singles. Each suggestion is now checked against the artist's Deezer catalogue before it enters the queue, fetching that catalogue if it isn't cached yet (keyless, 1–2 requests per artist). Titles Deezer lists *only* as a single or compilation are dropped; a title it also lists as an album or EP is kept.
+- `~~` A Lidarr timeout no longer shows as a bare "Request failed: 502". The message says Lidarr didn't answer in time (its metadata server is sometimes slow) and to try again. Connection failures are described too, including on auto-download.
+- `~~` When an artist is already in Lidarr and Lidarr knows the album but the artist's metadata profile hides that release type, the error says so and names the type (e.g. "Compilation"), instead of "could not find album".
+
+---
+
 ## [1.6.1] — 2026-12-16
 
 ### Fixed
