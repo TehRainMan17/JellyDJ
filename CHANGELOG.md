@@ -38,6 +38,9 @@ _Nothing pending._
 - `~~` **Search again** button for requested albums that haven't arrived yet.
 - `~~` **Failed requests explain themselves**: Lidarr's own error text is kept (e.g. "Path is already configured for another artist", "metadata server may be down") instead of a bare "400 Bad Request", and is shown on the queue card. When an artist is already in Lidarr but the album isn't listed, the message names the closest albums Lidarr does have and mentions metadata profiles. Auto-download failures are recorded on the item too.
 
+### Changed
+- Frontend build pins `electron-to-chromium` to 1.5.509 via npm `overrides`. npm's registry published 1.5.510 without a tarball, which broke every Docker build. Remove the override once upstream is fixed.
+
 ---
 
 ## [1.6.0] — 2026-12-16
