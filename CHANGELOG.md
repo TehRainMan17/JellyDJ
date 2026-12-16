@@ -19,6 +19,27 @@ _Nothing pending._
 
 ---
 
+## [1.6.1] — 2026-12-16
+
+### Fixed
+- `!!!` **Requests to Lidarr download.** New artists were added to Lidarr but their album was never searched. JellyDJ marked the album as wanted straight after adding the artist, and when Lidarr finished its first scan it applied the add settings ("monitor nothing") and un-wanted it again. JellyDJ now finds the album in Lidarr's catalogue first and adds the artist with that one album pre-selected (`albumsToMonitor`). That's the same request Lidarr's own "add album" screen makes. It then waits until Lidarr shows the album as wanted and triggers the search. Nothing is added if Lidarr has no such album.
+- `!!!` **New artists use your Lidarr quality profile.** JellyDJ used whichever quality profile Lidarr listed first, which could reject every available release. It now uses a profile named "JellyDJ" if you have one, otherwise your root folder's default, otherwise the profile most of your artists use.
+- `~~` The artist is picked by exact name from Lidarr's lookup, not just the first result (tribute and cover acts no longer win). Existing but unmonitored artists are monitored, with new releases still ignored, so the requested album can actually be grabbed.
+- `!!!` **Discovery no longer suggests albums you already have.** Ownership checks compared Last.fm/Deezer spellings with Jellyfin tags almost literally, so albums you own kept getting suggested. There is now one spelling-proof check that every path goes through:
+  - Artist names match across accents, "&"/"+"/"and", punctuation and a leading "The" (Beyoncé = Beyonce, Florence + the Machine = Florence and the Machine).
+  - Album titles match across editions, partial titles and "- EP" suffixes ("Midwest Princess" = "The Rise and Fall of a Midwest Princess"), but never across different numbers ("Vol. 1" ≠ "Vol. 2").
+  - An album counts as owned when 60% of its tracks are already in the library under any title. The old threshold was 90%, which let deluxe reissues and compilations through.
+  - Lidarr's "already have / already fetching" check uses the same matching. It used to need an exact title.
+- `~~` **"I have this" button** on queue cards: hides the album for good and tells discovery the artist is yours, without counting as a rejection.
+- `~~` Admin `GET /api/discovery/ownership-check?artist=&album=` explains any "do we have it?" decision.
+
+### Added
+- `~~` **Lidarr status per request**: the Approved tab shows what Lidarr is doing with each album. Possible states: not monitored, searching, downloading (with %), *downloaded but import blocked* (with Lidarr's own reason, e.g. "Unable to determine quality"), or downloaded.
+- `~~` **Search again** button for requested albums that haven't arrived yet.
+- `~~` **Failed requests explain themselves**: Lidarr's own error text is kept (e.g. "Path is already configured for another artist", "metadata server may be down") instead of a bare "400 Bad Request", and is shown on the queue card. When an artist is already in Lidarr but the album isn't listed, the message names the closest albums Lidarr does have and mentions metadata profiles. Auto-download failures are recorded on the item too.
+
+---
+
 ## [1.6.0] — 2026-12-16
 
 ### Fixed

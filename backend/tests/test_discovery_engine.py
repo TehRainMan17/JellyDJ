@@ -163,35 +163,77 @@ def test_new_release_risk_list():
 # ── Lidarr: the send function against a fake Lidarr ─────────────────────────
 
 class FakeLidarr:
-    def __init__(self, existing=False, albums=None, search_status=201):
+    """
+    Minimal Lidarr that behaves like the real one where it matters: a newly
+    added artist's albums appear after a scan, and the post-scan step applies
+    addOptions — albumsToMonitor overrides `monitor`, everything else is
+    unmonitored (this is what clobbered the old "PUT monitored" approach).
+    """
+
+    def __init__(self, existing=False, artist_monitored=True, search_status=201, scan_polls=1,
+                 catalogue=None):
         self.calls = []
         self.existing = existing
-        self.albums = albums if albums is not None else [
-            {"id": 11, "title": "Debut", "albumType": "Album"},
-            {"id": 12, "title": "Second", "albumType": "Album"},
-        ]
+        self.artist_monitored = artist_monitored
         self.search_status = search_status
+        self.scan_polls = scan_polls            # album GETs before the scan "completes"
+        self.catalogue = catalogue if catalogue is not None else [
+            {"title": "Debut", "albumType": "Album", "foreignAlbumId": "fa-11"},
+            {"title": "Second", "albumType": "Album", "foreignAlbumId": "fa-12"},
+        ]
+        self.albums = ([{**a, "id": 11 + i, "monitored": False} for i, a in enumerate(self.catalogue)]
+                       if existing else [])
+        self.add_options = None
+        self.polls = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else None
         self.calls.append((request.method, request.url.path, body))
-        p, m = request.url.path, request.method
-        artist = {"foreignArtistId": "mb-1", "artistName": "Newbie", "albums": []}
+        p, m, q = request.url.path, request.method, dict(request.url.params)
+        artist = {"foreignArtistId": "mb-1", "artistName": "Newbie"}
         if p == "/api/v1/artist/lookup":
-            return httpx.Response(200, json=[artist])
+            return httpx.Response(200, json=[{"foreignArtistId": "mb-x", "artistName": "Newbie Tribute"},
+                                             artist])
         if p == "/api/v1/artist" and m == "GET":
-            return httpx.Response(200, json=[{**artist, "id": 7}] if self.existing else [])
+            mine = [{**artist, "id": 7, "monitored": self.artist_monitored,
+                     "qualityProfileId": 9, "metadataProfileId": 2}] if self.existing else []
+            others = [{"foreignArtistId": f"o{i}", "artistName": f"O{i}", "id": 100 + i,
+                       "qualityProfileId": 9, "metadataProfileId": 2} for i in range(3)]
+            return httpx.Response(200, json=mine + others)
+        if p == "/api/v1/album/lookup":
+            return httpx.Response(200, json=[{**a, "artist": artist} for a in self.catalogue] +
+                                  [{"title": "Debut", "foreignAlbumId": "fake", "artist":
+                                    {"foreignArtistId": "mb-x"}}])
         if p == "/api/v1/artist" and m == "POST":
+            self.add_options = body["addOptions"]
+            self.added = body
             return httpx.Response(201, json={"id": 7})
+        if p.startswith("/api/v1/artist/") and m == "PUT":
+            self.artist_put = body
+            return httpx.Response(202, json=body)
         if p == "/api/v1/rootfolder":
-            return httpx.Response(200, json=[{"path": "/music"}])
+            return httpx.Response(200, json=[{"path": "/music", "defaultQualityProfileId": 3,
+                                              "defaultMetadataProfileId": 2}])
         if p == "/api/v1/qualityprofile":
-            return httpx.Response(200, json=[{"id": 1, "name": "Any"}, {"id": 5, "name": "JellyDJ"}])
+            return httpx.Response(200, json=[{"id": 1, "name": "Lossless only"}, {"id": 3, "name": "Any"},
+                                             {"id": 9, "name": "Standard"}])
         if p == "/api/v1/metadataprofile":
-            return httpx.Response(200, json=[{"id": 2}])
+            return httpx.Response(200, json=[{"id": 1}, {"id": 2}])
         if p == "/api/v1/album" and m == "GET":
+            if self.add_options is not None:
+                self.polls += 1
+                if self.polls == 1:          # scan in progress: albums listed, unmonitored
+                    self.albums = [{**a, "id": 11 + i, "monitored": False}
+                                   for i, a in enumerate(self.catalogue)]
+                if self.polls > self.scan_polls:   # post-scan addOptions step
+                    want = self.add_options.get("albumsToMonitor") or []
+                    for a in self.albums:
+                        a["monitored"] = a["foreignAlbumId"] in want
             return httpx.Response(200, json=self.albums)
         if p == "/api/v1/album/monitor":
+            for a in self.albums:
+                if a["id"] in body["albumIds"]:
+                    a["monitored"] = body["monitored"]
             return httpx.Response(202, json=[])
         if p == "/api/v1/command":
             if body and body.get("name") == "AlbumSearch":
@@ -219,16 +261,48 @@ def test_send_without_album_makes_no_request():
     assert r["ok"] is False and fake.calls == []
 
 
-def test_send_new_artist_requests_exactly_one_album():
-    fake = FakeLidarr()
+def test_send_new_artist_wants_exactly_one_album_atomically():
+    fake = FakeLidarr(scan_polls=2)
     r = _send(fake, "Second")
     assert r["ok"] is True and r["album_name"] == "Second"
-    post = next(b for (m, p, b) in fake.calls if m == "POST" and p == "/api/v1/artist")
-    assert post["monitorNewItems"] == "none" and post["addOptions"]["monitor"] == "none"
-    assert post["qualityProfileId"] == 5
-    mon = next(b for (m, p, b) in fake.calls if p == "/api/v1/album/monitor")
-    assert mon == {"albumIds": [12], "monitored": True}
-    assert fake.commands() == ["RefreshArtist", "AlbumSearch"]
+    opts = fake.added["addOptions"]
+    assert opts["albumsToMonitor"] == ["fa-12"]           # this artist's album, not the tribute's
+    assert opts["monitor"] == "none" and opts["searchForMissingAlbums"] is True
+    assert fake.added["monitorNewItems"] == "none"
+    assert fake.added["foreignArtistId"] == "mb-1"        # exact-name artist, not lookup[0]
+    # After Lidarr's post-scan step, exactly the requested album is wanted...
+    assert [a["title"] for a in fake.albums if a["monitored"]] == ["Second"]
+    # ...and we explicitly searched it.
+    assert fake.commands() == ["AlbumSearch"]
+
+
+def test_send_new_artist_uses_root_folder_default_profile():
+    fake = FakeLidarr()
+    _send(fake, "Debut")
+    assert fake.added["qualityProfileId"] == 3            # root default, not profiles[0]
+    assert fake.added["metadataProfileId"] == 2
+
+
+def test_send_new_artist_unknown_album_adds_nothing():
+    fake = FakeLidarr()
+    r = _send(fake, "Not A Real Album")
+    assert r["ok"] is False and "nothing was added" in r["message"]
+    assert not any(m == "POST" and p == "/api/v1/artist" for (m, p, _) in fake.calls)
+    assert fake.commands() == []
+
+
+def test_send_existing_artist_monitors_and_searches():
+    fake = FakeLidarr(existing=True)
+    r = _send(fake, "Debut")
+    assert r["ok"] is True
+    assert [a["title"] for a in fake.albums if a["monitored"]] == ["Debut"]
+    assert fake.commands() == ["AlbumSearch"]
+
+
+def test_send_existing_unmonitored_artist_gets_monitored_without_new_releases():
+    fake = FakeLidarr(existing=True, artist_monitored=False)
+    _send(fake, "Debut")
+    assert fake.artist_put["monitored"] is True and fake.artist_put["monitorNewItems"] == "none"
 
 
 def test_send_no_match_requests_nothing():
@@ -245,6 +319,37 @@ def test_send_failed_search_never_falls_back_to_artist_search():
     r = _send(fake, "Debut")
     assert r["ok"] is True           # monitored → RSS will pick it up
     assert "ArtistSearch" not in fake.commands()
+
+
+def test_choose_profiles_order():
+    qps = [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}]
+    mps = [{"id": 5}, {"id": 6}]
+    arts = [{"qualityProfileId": 2, "metadataProfileId": 6}] * 3
+    assert L.choose_profiles({}, qps, mps, arts) == (2, 6)                       # most used
+    assert L.choose_profiles({"defaultQualityProfileId": 1, "defaultMetadataProfileId": 5},
+                             qps, mps, arts) == (1, 5)                             # root default
+    assert L.choose_profiles({}, qps + [{"id": 9, "name": "JellyDJ"}], mps, arts)[0] == 9
+    assert L.choose_profiles({"defaultQualityProfileId": 77}, qps, mps, []) == (1, 5)  # stale default
+
+
+@pytest.mark.parametrize("queue,history,album,state", [
+    ([], [], {"monitored": True, "statistics": {"trackFileCount": 10, "totalTrackCount": 10}}, "downloaded"),
+    ([{"title": "X", "trackedDownloadState": "importPending", "trackedDownloadStatus": "warning",
+       "statusMessages": [{"messages": ["Unable to determine quality"]}]}], [],
+     {"monitored": True, "statistics": {}}, "import_blocked"),
+    ([{"title": "X", "trackedDownloadState": "downloading", "size": 100, "sizeleft": 25}], [],
+     {"monitored": True}, "downloading"),
+    ([], [], {"monitored": False}, "not_monitored"),
+    ([], [{"eventType": "downloadFailed"}], {"monitored": True}, "failed"),
+    ([], [], {"monitored": True}, "wanted"),
+])
+def test_lidarr_status_verdicts(queue, history, album, state):
+    st = L.summarise_status({"id": 1}, {"id": 2, **album}, queue, history)
+    assert st["state"] == state
+    if state == "import_blocked":
+        assert "Unable to determine quality" in st["verdict"]
+    if state == "downloading":
+        assert st["queue"][0]["progress"] == 75
 
 
 def test_resolve_track_album_prefers_full_album():
@@ -541,3 +646,129 @@ def test_populate_keeps_history_and_records_lanes(db, monkeypatch):
     new = db.query(DiscoveryQueueItem).filter_by(user_id=USER, status="pending").all()
     assert new and all(i.lane in ("kindred", "gap", "fresh", "legacy") for i in new)
     assert any(json.loads(i.evidence or "{}").get("seeds") for i in new)
+
+
+# ── Ownership: "do we already have it?" ──────────────────────────────────────
+
+from services.discovery.ownership import OwnedIndex, album_key, albums_match, artist_key
+
+
+@pytest.mark.parametrize("a,b", [
+    ("Beyoncé", "Beyonce"),
+    ("Florence + the Machine", "Florence and the Machine"),
+    ("The Black Keys", "Black Keys"),
+    ("Ke$ha", "Kesha"),
+    ("Simon & Garfunkel", "Simon and Garfunkel"),
+    ("Drake feat. Rihanna", "Drake"),
+])
+def test_artist_key_spellings(a, b):
+    assert artist_key(a) == artist_key(b)
+
+
+@pytest.mark.parametrize("a,b,same", [
+    ("Midwest Princess", "The Rise and Fall of a Midwest Princess", True),
+    ("Currents", "Currents (Deluxe Edition)", True),
+    ("÷", "÷ (Deluxe)", True),
+    ("Hozier - EP", "Hozier", True),
+    ("Rumours", "Rumours - 2004 Remaster", True),
+    ("Vol. 1", "Vol. 2", False),
+    ("1989", "1984", False),
+    ("Hits", "Greatest Hits Live", False),
+    ("Lonerism", "Innerspeaker", False),
+])
+def test_album_matching(a, b, same):
+    assert albums_match(album_key(a), album_key(b)) is same
+
+
+def test_owned_index_artist_variants_and_tracks():
+    idx = OwnedIndex()
+    idx.add("Chappell Roan", "The Rise and Fall of a Midwest Princess", "Good Luck, Babe!")
+    idx.add("Artist A; Artist B", "Joint Album")
+    assert idx.has_artist("chappell roan")
+    assert idx.owns_album("Chappell Roan", "Midwest Princess")
+    assert not idx.owns_album("Chappell Roan", "Some Other Record")
+    assert idx.owns_album("Artist B", "Joint Album")
+    assert idx.track_share("Chappell Roan", ["Good Luck Babe", "Femininomenon"]) == (1, 2)
+
+
+def test_kindred_never_pitches_an_artist_you_own_under_another_spelling(db):
+    _seed_world(db)
+    _track(db, "bey-1", "Beyonce", "Lemonade")        # library spelling
+    _rel(db, "Alpha", "Beyoncé", 0.9)                   # Last.fm spelling
+    _rel(db, "Bravo", "Beyoncé", 0.9)
+    _cache(db, "discography:beyoncé", {"albums": [{"name": "Renaissance", "playcount": 9_000_000}]})
+    db.commit()
+    G.invalidate()
+    ctx = E.build_context(db, USER)
+    assert all(artist_key(r.artist_name) != "beyonce" for r in E.kindred_candidates(ctx))
+
+
+def test_gap_lane_respects_partial_title_ownership(db):
+    _seed_world(db)
+    _track(db, "alpha-mp", "Alpha", "The Rise and Fall of a Midwest Princess")
+    _cache(db, "discography:alpha", {"albums": [
+        {"name": "Alpha Record", "playcount": 9_000_000},
+        {"name": "Midwest Princess", "playcount": 8_000_000},
+        {"name": "Alpha Newer", "playcount": 4_000_000},
+    ]})
+    db.commit()
+    ctx = E.build_context(db, USER)
+    gaps = {r.artist_name: r for r in E.gap_candidates(ctx)}
+    assert gaps["Alpha"].album_name == "Alpha Newer"
+
+
+def test_owned_status_teaches_artist_is_known(db):
+    _seed_world(db)
+    db.add(DiscoveryQueueItem(user_id=USER, artist_name="Convergent", album_name="Convergent Debut",
+                              status="owned"))
+    db.commit()
+    ctx = E.build_context(db, USER)
+    assert all(r.artist_name != "Convergent" for r in E.kindred_candidates(ctx))
+    assert "convergent" not in ctx.seeds.neg            # "I have this" is not a dislike
+    assert S.lane_posteriors(db, USER)["kindred"]["rejected"] == 0
+
+
+def test_populate_skips_albums_already_in_library(db, monkeypatch):
+    from routers import discovery as D
+    _seed_world(db)
+    _track(db, "own-1", "Newbie", "Big Album (Deluxe Edition)")
+    fake = E.DiscoveryRec(artist_name="Newbie", album_name="Big Album", release_year=None,
+                          popularity_score=90, image_url=None, why="x", source_artist="Alpha",
+                          source_affinity=90, lane="gap", evidence={})
+    fresh = E.DiscoveryRec(artist_name="Newbie", album_name="Other Album", release_year=None,
+                           popularity_score=80, image_url=None, why="y", source_artist="Alpha",
+                           source_affinity=90, lane="gap", evidence={})
+    db.commit()
+    monkeypatch.setattr(E, "recommend", lambda *a, **k: [fake, fresh])
+    asyncio.run(D._populate_queue_for_user(USER, db, limit=2))
+    names = {i.album_name for i in db.query(DiscoveryQueueItem).filter_by(status="pending")}
+    assert "Big Album" not in names and "Other Album" in names
+
+
+def test_lidarr_errors_carry_lidarrs_own_message():
+    def handler(request):
+        if request.url.path == "/api/v1/artist/lookup":
+            return httpx.Response(200, json=[{"foreignArtistId": "mb-1", "artistName": "Newbie"}])
+        if request.url.path == "/api/v1/artist" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v1/album/lookup":
+            return httpx.Response(200, json=[{"title": "Debut", "foreignAlbumId": "fa",
+                                              "artist": {"foreignArtistId": "mb-1"}}])
+        if request.url.path == "/api/v1/rootfolder":
+            return httpx.Response(200, json=[{"path": "/music"}])
+        if request.url.path in ("/api/v1/qualityprofile", "/api/v1/metadataprofile"):
+            return httpx.Response(200, json=[{"id": 1, "name": "Any"}])
+        if request.url.path == "/api/v1/artist" and request.method == "POST":
+            return httpx.Response(400, json=[{"propertyName": "Path",
+                                              "errorMessage": "Path is already configured for another artist"}])
+        return httpx.Response(404)
+    from routers.discovery import _send_to_lidarr
+    with pytest.raises(L.LidarrError, match="already configured for another artist"):
+        asyncio.run(_send_to_lidarr("Newbie", "Debut", "http://l", "k",
+                                    transport=httpx.MockTransport(handler), sleep=_nosleep))
+
+
+def test_existing_artist_missing_album_names_closest_titles():
+    fake = FakeLidarr(existing=True)
+    r = _send(fake, "Debut Live")
+    assert r["ok"] is False and "Closest it has: Debut" in r["message"]

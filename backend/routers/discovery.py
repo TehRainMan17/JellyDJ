@@ -43,142 +43,162 @@ def _get_lidarr_creds(db: Session) -> tuple[str, str]:
     return row.base_url.rstrip("/"), decrypt(row.api_key_encrypted)
 
 
-async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_key: str,
-                          transport=None, sleep=None) -> dict:
-    """
-    Request exactly ONE album from Lidarr.  See services/lidarr.py for the
-    contract: no album → no request; new artists are added with nothing
-    monitored and monitorNewItems=none; the album must match strictly; only
-    an AlbumSearch for that album is ever triggered.
+_WHAT = {"/api/v1/artist/lookup": "artist lookup", "/api/v1/album/lookup": "album lookup",
+         "/api/v1/artist": "artist list", "/api/v1/album": "album list",
+         "/api/v1/rootfolder": "root folder list", "/api/v1/qualityprofile": "quality profiles",
+         "/api/v1/metadataprofile": "metadata profiles"}
 
-    Returns {"ok", "message", "album_name"}.  ok=False leaves the queue item
-    unsent so it can be retried or fixed.
+
+async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_key: str,
+                          transport=None, sleep=None, verify_attempts: int = 10) -> dict:
+    """
+    Request exactly ONE album from Lidarr and make sure Lidarr is actually
+    searching for it.  See services/lidarr.py for the contract.
+
+    New artist:  find the album in Lidarr's catalogue FIRST (nothing is added
+                 if it isn't there), then add the artist with
+                 addOptions.albumsToMonitor=[that album] + searchForMissingAlbums,
+                 so Lidarr itself monitors and searches it after its first scan.
+                 (Monitoring it ourselves right after the add raced Lidarr's
+                 post-scan step, which unmonitored it again.)  Then wait until
+                 Lidarr shows the album monitored and trigger an AlbumSearch.
+    Existing:    monitor the album and AlbumSearch it.  If the artist itself
+                 was unmonitored, monitor it with new releases still ignored.
+    Profiles:    the root folder's defaults / the user's usual profiles, not
+                 whichever happens to be listed first.
+
+    Returns {"ok", "message", "album_name"}.
     """
     import asyncio
-    from services.lidarr import pick_album, safe_add_payload
+    from services.discovery.ownership import artist_key
+    from services.lidarr import (LidarrError, choose_profiles, closest_titles, explain_response,
+                                 pick_album, pick_lookup_album, request_artist_payload)
 
     sleep = sleep or asyncio.sleep
     headers = {"X-Api-Key": api_key}
 
+    def _fail(msg: str, album: str = "") -> dict:
+        return {"ok": False, "album_name": album, "message": msg}
+
     if not (album_name or "").strip():
-        return {"ok": False, "album_name": "",
-                "message": f"No album specified for '{artist_name}' — JellyDJ only requests "
-                           f"specific albums, never whole artists"}
+        return _fail(f"No album specified for '{artist_name}' — JellyDJ only requests specific "
+                     f"albums, never whole artists")
 
     async with httpx.AsyncClient(timeout=60.0, transport=transport) as client:
-        # Step 1: look the artist up
-        search_resp = await client.get(f"{base_url}/api/v1/artist/lookup",
-                                       headers=headers, params={"term": artist_name})
-        search_resp.raise_for_status()
-        results = search_resp.json()
+        async def _get(path, **params):
+            r = await client.get(f"{base_url}{path}", headers=headers, params=params or None)
+            explain_response(r, _WHAT.get(path, path))
+            return r.json()
+
+        async def _command(body):
+            return await client.post(f"{base_url}/api/v1/command", headers=headers, json=body)
+
+        # ── Which artist? Prefer an exact (spelling-proof) name match ─────────
+        results = await _get("/api/v1/artist/lookup", term=artist_name)
         if not results:
-            return {"ok": False, "album_name": "",
-                    "message": f"Artist '{artist_name}' not found in Lidarr lookup"}
+            return _fail(f"Artist '{artist_name}' not found in Lidarr lookup")
+        want = artist_key(artist_name)
+        artist = next((r for r in results if artist_key(r.get("artistName", "")) == want), results[0])
+        fid = artist.get("foreignArtistId")
+        shown = artist.get("artistName", artist_name)
 
-        artist = results[0]
-        foreign_artist_id = artist.get("foreignArtistId")
-        artist_name_found = artist.get("artistName", artist_name)
+        existing_list = await _get("/api/v1/artist")
+        existing = next((a for a in existing_list if a.get("foreignArtistId") == fid), None)
 
-        # Step 2: already in Lidarr?
-        existing_resp = await client.get(f"{base_url}/api/v1/artist", headers=headers)
-        existing_resp.raise_for_status()
-        existing_map = {a.get("foreignArtistId"): a for a in existing_resp.json()}
-        artist_already_exists = foreign_artist_id in existing_map
-
-        if artist_already_exists:
-            lidarr_artist_id = existing_map[foreign_artist_id].get("id")
-            log.info(f"  '{artist_name_found}' already in Lidarr (id={lidarr_artist_id})")
-        else:
-            root_resp = await client.get(f"{base_url}/api/v1/rootfolder", headers=headers)
-            root_resp.raise_for_status()
-            roots = root_resp.json()
-            if not roots:
-                return {"ok": False, "album_name": "",
-                        "message": "No root folders configured in Lidarr"}
-
-            qp_resp = await client.get(f"{base_url}/api/v1/qualityprofile", headers=headers)
-            qp_resp.raise_for_status()
-            profiles = qp_resp.json()
-            quality_profile_id = next(
-                (p["id"] for p in profiles if p.get("name", "").lower() == "jellydj"),
-                profiles[0]["id"] if profiles else 1,
-            )
-            mp_resp = await client.get(f"{base_url}/api/v1/metadataprofile", headers=headers)
-            mp_resp.raise_for_status()
-            meta_profiles = mp_resp.json()
-            metadata_profile_id = meta_profiles[0]["id"] if meta_profiles else 1
-
-            add_resp = await client.post(
-                f"{base_url}/api/v1/artist", headers=headers,
-                json=safe_add_payload(artist, quality_profile_id, metadata_profile_id,
-                                      roots[0]["path"]),
-            )
-            add_resp.raise_for_status()
-            lidarr_artist_id = add_resp.json().get("id")
-            log.info(f"  Added '{artist_name_found}' to Lidarr (id={lidarr_artist_id}, "
-                     f"nothing monitored, new releases ignored)")
-
-        if not lidarr_artist_id:
-            return {"ok": False, "album_name": "",
-                    "message": f"Lidarr returned no id for '{artist_name_found}'"}
-
-        # Step 3: refresh + find the album (new artists need a moment to scan)
-        await client.post(f"{base_url}/api/v1/command", headers=headers,
-                          json={"name": "RefreshArtist", "artistId": lidarr_artist_id})
-        albums: list = []
-        max_attempts = 5 if not artist_already_exists else 2
-        for attempt in range(max_attempts):
-            if attempt > 0:
-                await sleep(4)
-            albums_resp = await client.get(f"{base_url}/api/v1/album", headers=headers,
-                                           params={"artistId": lidarr_artist_id})
-            if albums_resp.status_code == 200:
-                albums = albums_resp.json() or []
-                if albums:
+        # ── New artist: album first, then an atomic "add + want this one" ─────
+        if existing is None:
+            found = None
+            for term in (f"{shown} {album_name}", album_name):
+                found = pick_lookup_album(await _get("/api/v1/album/lookup", term=term), fid, album_name)
+                if found:
                     break
-            log.info(f"  Waiting for Lidarr albums (attempt {attempt+1}/{max_attempts})...")
+            if not found:
+                return _fail(f"Lidarr's catalogue has no album '{album_name}' by '{shown}' — "
+                             f"nothing was added")
+            foreign_album_id = found.get("foreignAlbumId")
+            title = found.get("title", album_name)
 
-        action = "already in" if artist_already_exists else "added to"
-        prefix = f"'{artist_name_found}' {action} Lidarr"
-        if not albums:
-            return {"ok": False, "album_name": "",
-                    "message": f"{prefix} — Lidarr returned no albums for '{artist_name_found}'"}
+            roots = await _get("/api/v1/rootfolder")
+            if not roots:
+                return _fail("No root folders configured in Lidarr")
+            q_id, m_id = choose_profiles(roots[0], await _get("/api/v1/qualityprofile"),
+                                         await _get("/api/v1/metadataprofile"), existing_list)
+            add = await client.post(f"{base_url}/api/v1/artist", headers=headers,
+                                    json=request_artist_payload(artist, q_id, m_id, roots[0]["path"],
+                                                                foreign_album_id))
+            explain_response(add, f"adding artist '{shown}'")
+            artist_id = add.json().get("id")
+            log.info(f"  Added '{shown}' (id={artist_id}, quality profile {q_id}) wanting only '{title}'")
 
+            # Wait for Lidarr's first scan to list the album as monitored.
+            album = None
+            for attempt in range(verify_attempts):
+                await sleep(4 if attempt else 2)
+                albums = await _get("/api/v1/album", artistId=artist_id)
+                album = next((a for a in albums if a.get("foreignAlbumId") == foreign_album_id), None)
+                if album and album.get("monitored"):
+                    break
+            if album is None:
+                return _fail(f"'{shown}' added to Lidarr, but Lidarr hasn't listed '{title}' yet — "
+                             f"its metadata profile may exclude this release type", title)
+            if not album.get("monitored"):
+                # Scan still running; albumsToMonitor will keep it monitored afterwards.
+                await client.put(f"{base_url}/api/v1/album/monitor", headers=headers,
+                                 json={"albumIds": [album["id"]], "monitored": True})
+            cmd = await _command({"name": "AlbumSearch", "albumIds": [album["id"]]})
+            log.info(f"  AlbumSearch '{title}': HTTP {cmd.status_code}")
+            return {"ok": True, "album_name": title,
+                    "message": f"'{shown}' added to Lidarr — searching for '{title}'"}
+
+        # ── Existing artist ───────────────────────────────────────────────────
+        artist_id = existing.get("id")
+        albums = await _get("/api/v1/album", artistId=artist_id)
         match = pick_album(albums, album_name)
         if match is None:
-            titles = ", ".join(sorted({a.get('title', '') for a in albums})[:6])
-            log.info(f"  No strict match for '{album_name}' among: {titles}")
-            return {"ok": False, "album_name": "",
-                    "message": f"{prefix} — could not find album '{album_name}' "
-                               f"(nothing was requested)"}
+            await _command({"name": "RefreshArtist", "artistId": artist_id})
+            for _ in range(2):
+                await sleep(4)
+                match = pick_album(await _get("/api/v1/album", artistId=artist_id), album_name)
+                if match:
+                    break
+        if match is None:
+            near = closest_titles(albums, album_name)
+            log.info(f"  No strict match for '{album_name}'; closest: {near}")
+            return _fail(f"'{shown}' is already in Lidarr, but Lidarr lists no album called "
+                         f"'{album_name}' (nothing was requested). "
+                         + (f"Closest it has: {', '.join(near)}. " if near else
+                            "Lidarr lists no albums for them at all. ")
+                         + "If the album exists, its release type may be excluded by the artist's "
+                           "metadata profile in Lidarr.")
+        title = match.get("title", album_name)
 
-        album_id = match["id"]
-        album_title = match.get("title", album_name)
+        if not existing.get("monitored"):
+            # An unmonitored artist's albums are never grabbed.  Monitor the
+            # artist, but keep new releases ignored — they were off anyway.
+            body = {**existing, "monitored": True, "monitorNewItems": "none"}
+            await client.put(f"{base_url}/api/v1/artist/{artist_id}", headers=headers, json=body)
 
-        # Step 4: monitor exactly this album
         mon = await client.put(f"{base_url}/api/v1/album/monitor", headers=headers,
-                               json={"albumIds": [album_id], "monitored": True})
+                               json={"albumIds": [match["id"]], "monitored": True})
         if mon.status_code not in (200, 202):
             match["monitored"] = True
-            mon = await client.put(f"{base_url}/api/v1/album/{album_id}", headers=headers,
-                                   json=match)
+            mon = await client.put(f"{base_url}/api/v1/album/{match['id']}", headers=headers, json=match)
         if mon.status_code not in (200, 202):
-            return {"ok": False, "album_name": album_title,
-                    "message": f"{prefix} — Lidarr refused to monitor '{album_title}' "
-                               f"(HTTP {mon.status_code})"}
+            return _fail(f"Lidarr refused to monitor '{title}' (HTTP {mon.status_code})", title)
 
-        # Step 5: search for exactly this album.  No ArtistSearch fallback — a
-        # failed search still leaves the album monitored, so Lidarr's RSS sync
-        # picks it up when a release appears.
-        cmd = await client.post(f"{base_url}/api/v1/command", headers=headers,
-                                json={"name": "AlbumSearch", "albumIds": [album_id]})
-        log.info(f"  AlbumSearch '{album_title}': HTTP {cmd.status_code}")
+        cmd = await _command({"name": "AlbumSearch", "albumIds": [match["id"]]})
+        log.info(f"  AlbumSearch '{title}': HTTP {cmd.status_code}")
         if cmd.status_code in (200, 201):
-            return {"ok": True, "album_name": album_title,
-                    "message": f"{prefix} — search triggered for '{album_title}'"}
-        return {"ok": True, "album_name": album_title,
-                "message": f"{prefix} — '{album_title}' monitored; search will retry "
+            return {"ok": True, "album_name": title,
+                    "message": f"'{shown}' already in Lidarr — searching for '{title}'"}
+        return {"ok": True, "album_name": title,
+                "message": f"'{title}' monitored; Lidarr will pick it up on its next check "
                            f"(AlbumSearch HTTP {cmd.status_code})"}
+
+
+# An album counts as "already owned" when this share of its tracks is in the
+# library under any title (was 90%, which let reissues/deluxe editions through).
+OWNED_TRACK_SHARE = 0.6
 
 
 # ── Queue population ──────────────────────────────────────────────────────────
@@ -209,6 +229,10 @@ async def _populate_queue_for_user(
     from services.recommender import recommend_new_albums
     from services.library_dedup import validate_album_in_lidarr, tracks_in_library_for_album
     from services.discovery import engine as discovery_engine
+    from services.discovery.ownership import OwnedIndex, album_key, artist_key
+
+    def _k(artist: str, album: str) -> str:
+        return f"{artist_key(artist)}::{album_key(album)}"
 
     # ── Lidarr creds ──────────────────────────────────────────────────────────
     lidarr_base_url = ""
@@ -249,10 +273,13 @@ async def _populate_queue_for_user(
     kept_rows = db.query(DiscoveryQueueItem.artist_name, DiscoveryQueueItem.album_name
                          ).filter(
         DiscoveryQueueItem.user_id == user_id,
-        DiscoveryQueueItem.status.in_(["approved", "rejected", "snoozed"]),
+        DiscoveryQueueItem.status.in_(["approved", "rejected", "snoozed", "owned"]),
     ).all()
     for row in kept_rows:
-        excluded.add(f"{row.artist_name.lower()}::{(row.album_name or '').lower()}")
+        excluded.add(_k(row.artist_name, row.album_name or ""))
+
+    # What's in Jellyfin right now, spelling-proof (artist + album + track titles)
+    library_index = OwnedIndex.from_library(db)
 
     log.info(f"  Exclusion set: {len(excluded)} kept/actioned items")
 
@@ -263,7 +290,7 @@ async def _populate_queue_for_user(
     # Ask Lidarr what it's already monitoring. This catches albums that were
     # just downloaded but haven't shown up in LibraryTrack yet (pre-index).
     # Also catches albums that were manually added to Lidarr outside JellyDJ.
-    lidarr_monitored_albums: set[str] = set()   # "artist_lower::album_lower"
+    lidarr_monitored_albums = OwnedIndex()       # albums Lidarr has files for or is fetching
     lidarr_monitored_artists: set[str] = set()  # artist names Lidarr already has
 
     if lidarr_base_url:
@@ -288,13 +315,13 @@ async def _populate_queue_for_user(
                             continue
                         aname = id_to_name.get(alb.get("artistId")) or \
                             ((alb.get("artist") or {}).get("artistName") or "").lower()
-                        albname = (alb.get("title") or "").lower()
+                        albname = alb.get("title") or ""
                         if aname and albname:
-                            lidarr_monitored_albums.add(f"{aname}::{albname}")
+                            lidarr_monitored_albums.add(aname, albname)
 
             log.info(
                 f"  Lidarr: {len(lidarr_monitored_artists)} artists, "
-                f"{len(lidarr_monitored_albums)} wanted/owned albums"
+                f"{sum(len(v) for v in lidarr_monitored_albums.albums.values())} wanted/owned albums"
             )
         except Exception as e:
             log.warning(f"  Could not fetch Lidarr albums: {e}")
@@ -327,16 +354,21 @@ async def _populate_queue_for_user(
         if added >= effective_limit:
             break
 
-        alow = rec.artist_name.lower()
-        alblow = (rec.album_name or "").lower()
-        dedup_key = f"{alow}::{alblow}"
+        dedup_key = _k(rec.artist_name, rec.album_name or "")
 
         if dedup_key in excluded:
             continue
 
-        # Check Lidarr monitored albums (live exclusion)
-        if dedup_key in lidarr_monitored_albums:
-            log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — already monitored in Lidarr")
+        # Already in Jellyfin (any spelling of artist or album)?
+        have = library_index.match_album(rec.artist_name, rec.album_name or "")
+        if have:
+            log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — in library as '{have}'")
+            excluded.add(dedup_key)
+            continue
+
+        # Already downloaded or being fetched by Lidarr?
+        if lidarr_monitored_albums.owns_album(rec.artist_name, rec.album_name or ""):
+            log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — already in Lidarr")
             excluded.add(dedup_key)
             continue
 
@@ -367,25 +399,32 @@ async def _populate_queue_for_user(
 
                     album_name_to_use = validation["lidarr_album_name"] or album_name_to_use
 
-                    # Re-check dedup with canonical Lidarr album name
-                    canonical_key = f"{alow}::{album_name_to_use.lower()}"
-                    if canonical_key in excluded or canonical_key in lidarr_monitored_albums:
-                        log.info(f"  Skipping '{rec.artist_name}' / '{album_name_to_use}' — canonical name already excluded")
+                    # Re-check everything with Lidarr's canonical album name
+                    canonical_key = _k(rec.artist_name, album_name_to_use)
+                    if (canonical_key in excluded
+                            or library_index.owns_album(rec.artist_name, album_name_to_use)
+                            or lidarr_monitored_albums.owns_album(rec.artist_name, album_name_to_use)):
+                        log.info(f"  Skipping '{rec.artist_name}' / '{album_name_to_use}' — "
+                                 f"canonical name already owned/excluded")
                         excluded.add(dedup_key)
                         continue
 
+                    # Same songs under a different album title (deluxe reissue,
+                    # compilation, singles)?  Mostly-owned → don't suggest.
                     if validation["track_names"]:
-                        owned, total = tracks_in_library_for_album(
-                            rec.artist_name, validation["track_names"], db
-                        )
+                        owned, total = library_index.track_share(
+                            rec.artist_name, validation["track_names"])
+                        if total and owned / total < OWNED_TRACK_SHARE:
+                            owned, total = tracks_in_library_for_album(
+                                rec.artist_name, validation["track_names"], db)
                         if total > 0:
                             overlap_pct = owned / total
                             log.info(
                                 f"  '{rec.artist_name}' / '{album_name_to_use}': "
                                 f"{owned}/{total} tracks owned ({overlap_pct:.0%})"
                             )
-                            if overlap_pct >= 0.90:
-                                log.info(f"  Skipping — >90% tracks already owned")
+                            if overlap_pct >= OWNED_TRACK_SHARE:
+                                log.info(f"  Skipping — {overlap_pct:.0%} of its tracks already owned")
                                 excluded.add(dedup_key)
                                 continue
                 else:
@@ -529,6 +568,29 @@ async def discovery_evaluate_outcomes(
     return {"ok": True, "outcomes": await asyncio.to_thread(_run)}
 
 
+@router.get("/ownership-check")
+def ownership_check(
+    artist: str = Query(...),
+    album: str = Query(""),
+    db: Session = Depends(get_db),
+    _: UserContext = Depends(require_admin),
+):
+    """
+    Why does discovery think you do / don't have this?  Shows how the names
+    normalise, whether the artist is known, which library album matched,
+    and the library albums on file for that artist.
+    """
+    from services.discovery.ownership import OwnedIndex, album_key, artist_key
+    idx = OwnedIndex.from_library(db)
+    return {
+        "artist_key": artist_key(artist),
+        "album_key": album_key(album) if album else "",
+        "artist_in_library": idx.has_artist(artist),
+        "matched_library_album": idx.match_album(artist, album) if album else None,
+        "library_albums_for_artist": sorted(set(idx.owned_album_titles(artist))),
+    }
+
+
 # ── Lidarr safety ─────────────────────────────────────────────────────────────
 
 @router.get("/lidarr/new-release-monitoring")
@@ -605,6 +667,7 @@ def get_counts(
         "approved": counts.get("approved", 0),
         "rejected": counts.get("rejected", 0),
         "snoozed": counts.get("snoozed", 0),
+        "owned": counts.get("owned", 0),
         "total": sum(counts.values()),
     }
 
@@ -657,7 +720,7 @@ def action_item(
     current_user: UserContext = Depends(require_admin),
 ):
     """Approve, reject, or snooze a queue item. Admin-only."""
-    if payload.status not in ("approved", "rejected", "snoozed", "pending"):
+    if payload.status not in ("approved", "rejected", "snoozed", "pending", "owned"):
         raise HTTPException(400, f"Invalid status '{payload.status}'")
 
     item = db.query(DiscoveryQueueItem).filter_by(id=item_id).first()
@@ -704,6 +767,31 @@ async def send_to_lidarr(
         raise HTTPException(502, result["message"])
 
     return {"ok": True, "message": result["message"]}
+
+
+@router.get("/{item_id}/lidarr-status")
+async def lidarr_status(
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """What Lidarr is doing with this request: monitored, searching, downloading,
+    import blocked (with Lidarr's own reason), downloaded."""
+    from services.lidarr import album_status
+    item = db.query(DiscoveryQueueItem).filter_by(id=item_id).first()
+    if not item:
+        raise HTTPException(404, "Item not found")
+    if not current_user.is_admin and item.user_id != current_user.user_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not your item")
+    try:
+        base_url, api_key = _get_lidarr_creds(db)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await album_status(client, base_url, api_key, item.artist_name, item.album_name)
+    except Exception as e:
+        raise HTTPException(502, f"Lidarr: {e}")
 
 
 @router.post("/{item_id}/pin")

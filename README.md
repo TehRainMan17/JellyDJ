@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.6.0" /></a>
+  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/release-v1.6.1-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.6.1" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/stargazers"><img src="https://img.shields.io/github/stars/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=5be6f5&labelColor=090b22&logoColor=5be6f5" alt="Stars" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/network/members"><img src="https://img.shields.io/github/forks/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=a28ffb&labelColor=090b22&logoColor=a28ffb" alt="Forks" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/issues"><img src="https://img.shields.io/github/issues/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=f87171&labelColor=090b22&logoColor=f87171" alt="Issues" /></a>
@@ -164,7 +164,7 @@ This is early days on this project and, as such, large portions are unfinished, 
 | 📋 | **Smart Playlists** | *For You*, *New For You*, *Most Played*, *Recently Played* — auto-generated directly in Jellyfin |
 | 🎛️ | **Playlist Customization** | Full block-based playlist editor — mix and chain scoring signals with fine-grained controls |
 | 🔭 | **Discovery Queue** | Albums you'll love from three lanes: new artists that several of your favourites point to, loved albums missing from your library, and new releases from artists you love. It learns from what you actually play once an album arrives |
-| 📥 | **Auto-Download** | Approved discoveries go straight to Lidarr, one specific album at a time. JellyDJ never makes Lidarr grab an artist's whole catalogue or future releases |
+| 📥 | **Auto-Download** | Approved discoveries go straight to Lidarr, one specific album at a time. JellyDJ never makes Lidarr grab an artist's whole catalogue or future releases. Each request shows its live Lidarr status (searching, downloading, import blocked, done) |
 | 🔥 | **Billboard Hot 100** | Weekly chart data cross-referenced with your library so you never miss a trending track |
 | 📡 | **Webhook Scoring** | Jellyfin playback events update taste profiles in real time — skips count against bad recs |
 | 📊 | **Insights** | Full score breakdowns, genre affinities, top artists, skip analysis, and listening stats per user |

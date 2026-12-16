@@ -56,7 +56,7 @@ from sqlalchemy.orm import Session
 from services.discovery import albums as alb
 from services.discovery import signals as sig
 from services.discovery.graph import Graph, get_graph, propagate
-from services.lidarr import norm_album
+from services.discovery.ownership import OwnedIndex, album_key, artist_key
 from services.taste.model import TasteModel, get_model, norm_artist, norm_genre, _VARIOUS
 
 log = logging.getLogger(__name__)
@@ -97,8 +97,8 @@ class Context:
     graph: Graph
     seeds: sig.Seeds
     pos_init: dict[str, float]
-    library: set[str]
-    owned: dict[str, set[str]]
+    library: set[str]            # norm_artist keys (graph space) of library/played artists
+    index: OwnedIndex            # spelling-proof "do we already have it?"
     excluded_albums: set[str]
     excluded_artists: set[str]
     catalog: alb.Catalog
@@ -106,23 +106,24 @@ class Context:
 
 # ── Context ──────────────────────────────────────────────────────────────────
 
-def _owned_albums(db: Session) -> tuple[set[str], dict[str, set[str]]]:
+def _akey(artist: str, album: str) -> str:
+    return f"{artist_key(artist)}::{album_key(album)}"
+
+
+def _library_keys(db: Session) -> set[str]:
     from models import LibraryTrack, Play
-    owned: dict[str, set[str]] = defaultdict(set)
     library: set[str] = set()
-    for r in db.query(LibraryTrack.artist_name, LibraryTrack.album_artist,
-                      LibraryTrack.album_name).filter(LibraryTrack.missing_since.is_(None)).distinct():
+    for r in db.query(LibraryTrack.artist_name, LibraryTrack.album_artist).filter(
+            LibraryTrack.missing_since.is_(None)).distinct():
         for name in (r.artist_name, r.album_artist):
             k = norm_artist(name or "")
             if k and k not in _VARIOUS:
                 library.add(k)
-                if r.album_name:
-                    owned[k].add(norm_album(r.album_name))
     for r in db.query(Play.artist_name).distinct():
         k = norm_artist(r.artist_name or "")
         if k:
             library.add(k)
-    return library, owned
+    return library
 
 
 def _exclusions(db: Session, user_id: str, library: set[str]) -> tuple[set[str], set[str]]:
@@ -135,10 +136,15 @@ def _exclusions(db: Session, user_id: str, library: set[str]) -> tuple[set[str],
     for it in db.query(DiscoveryQueueItem.artist_name, DiscoveryQueueItem.album_name,
                        DiscoveryQueueItem.status, DiscoveryQueueItem.added_at).filter(
             DiscoveryQueueItem.user_id == user_id).all():
-        k = norm_artist(it.artist_name or "")
-        albums.add(f"{k}::{norm_album(it.album_name or '')}")
+        albums.add(_akey(it.artist_name or "", it.album_name or ""))
+        if it.status == "owned":
+            # The user told us they have it — the matcher missed a spelling.
+            # Treat the artist as known so they're never pitched as "new".
+            artists.add(artist_key(it.artist_name or ""))
+            continue
         when = it.added_at or datetime.utcnow()
-        if k not in library:
+        if norm_artist(it.artist_name or "") not in library:
+            k = artist_key(it.artist_name or "")
             if it.status == "rejected" and when >= cutoff_reject:
                 artists.add(k)
             elif it.status in ("approved", "snoozed") and when >= cutoff_recent:
@@ -148,7 +154,8 @@ def _exclusions(db: Session, user_id: str, library: set[str]) -> tuple[set[str],
 
 def build_context(db: Session, user_id: str) -> Optional[Context]:
     model = get_model(db, user_id)
-    library, owned = _owned_albums(db)
+    library = _library_keys(db)
+    index = OwnedIndex.from_library(db)
     credit = sig.seed_credit(db, user_id)
     negs = sig.explicit_negatives(db, user_id, library)
     seeds = sig.seeds(model, credit=credit, extra_neg=negs)
@@ -158,7 +165,7 @@ def build_context(db: Session, user_id: str) -> Optional[Context]:
     ex_albums, ex_artists = _exclusions(db, user_id, library)
     return Context(
         model=model, graph=get_graph(db), seeds=seeds, pos_init=sig.normalise(seeds.pos),
-        library=library, owned=owned, excluded_albums=ex_albums, excluded_artists=ex_artists,
+        library=library, index=index, excluded_albums=ex_albums, excluded_artists=ex_artists,
         catalog=alb.Catalog(db),
     )
 
@@ -178,8 +185,11 @@ def kindred_affinity(ctx: Context) -> list[tuple[str, float]]:
 
     raw = {}
     for v, m in pos.items():
-        if v in ctx.library or v in ctx.excluded_artists or v in _VARIOUS or v.startswith("~"):
+        if v in ctx.library or v in _VARIOUS or v.startswith("~"):
             continue
+        name = g.name(v)
+        if artist_key(name) in ctx.excluded_artists or ctx.index.has_artist(name):
+            continue          # spelled differently, but it's an artist you have / rejected
         raw[v] = m / (g.centrality.get(v, 1.0) ** HUB_GAMMA)
     if not raw:
         return []
@@ -275,10 +285,10 @@ def kindred_candidates(ctx: Context, limit: int = KINDRED_EVAL) -> list[Discover
         tags = [t for t in (info.get("tags") or []) if isinstance(t, str)]
         if _is_holiday_artist(name.lower(), tags):
             continue
-        pick = alb.entry_album(ctx.catalog, name, ctx.owned.get(v, set()))
+        pick = alb.entry_album(ctx.catalog, name, lambda t, n=name: ctx.index.owns_album(n, t))
         if pick is None:
             continue             # frontier crawler will fetch their albums
-        if f"{v}::{norm_album(pick.title)}" in ctx.excluded_albums:
+        if _akey(name, pick.title) in ctx.excluded_albums:
             continue
         ev = explain(ctx, v)
         if not ev["seeds"]:
@@ -310,9 +320,10 @@ def gap_candidates(ctx: Context) -> list[DiscoveryRec]:
     out = []
     for k, love in _loved(ctx, LOVED_FOR_GAP):
         name = ctx.model.artists[k].name
-        owned = ctx.owned.get(k, set())
-        for pick in alb.gap_albums(ctx.catalog, name, owned):
-            if f"{k}::{norm_album(pick.title)}" in ctx.excluded_albums:
+        owned = ctx.index.owned_album_titles(name)
+        for pick in alb.gap_albums(ctx.catalog, name, lambda t, n=name: ctx.index.owns_album(n, t),
+                                   len(owned)):
+            if _akey(name, pick.title) in ctx.excluded_albums:
                 continue
             match = (love ** 0.7) * pick.rel
             nth = "most-played album" if pick.rank == 1 else f"#{pick.rank} most-played album"
@@ -334,8 +345,9 @@ def fresh_candidates(ctx: Context, today=None) -> list[DiscoveryRec]:
     out = []
     for k, love in _loved(ctx, LOVED_FOR_FRESH):
         name = ctx.model.artists[k].name
-        for pick in alb.fresh_albums(ctx.catalog, name, ctx.owned.get(k, set()), today=today):
-            if f"{k}::{norm_album(pick.title)}" in ctx.excluded_albums:
+        for pick in alb.fresh_albums(ctx.catalog, name, lambda t, n=name: ctx.index.owns_album(n, t),
+                                     today=today):
+            if _akey(name, pick.title) in ctx.excluded_albums:
                 continue
             kind = "EP" if pick.record_type == "ep" else "album"
             out.append(DiscoveryRec(
@@ -423,7 +435,7 @@ def recommend(db: Session, user_id: str, limit: int, rng: Optional[random.Random
     genre_cap = max(2, limit // 4)
     for lane, recs in pools.items():
         for r in recs:
-            key = f"{norm_artist(r.artist_name)}::{norm_album(r.album_name)}"
+            key = _akey(r.artist_name, r.album_name)
             if key in seen:
                 continue
             if lane == "kindred":
@@ -443,7 +455,7 @@ def recommend(db: Session, user_id: str, limit: int, rng: Optional[random.Random
     # release the album keys we didn't end up using so other users can get them
     for l, recs in picked.items():
         for r in recs[quotas.get(l, 0):]:
-            seen.discard(f"{norm_artist(r.artist_name)}::{norm_album(r.album_name)}")
+            seen.discard(_akey(r.artist_name, r.album_name))
     out = _interleave(chosen, quotas)
     log.info("Discovery v3 [%s]: pools kindred=%d gap=%d fresh=%d → quotas %s",
              user_id[:8], len(pools["kindred"]), len(pools["gap"]), len(pools["fresh"]), quotas)
@@ -464,7 +476,7 @@ def report(db: Session, user_id: str) -> dict:
     outcomes = defaultdict(int)
     for it in recent:
         outcomes[it.outcome or "waiting"] += 1
-    library, _ = _owned_albums(db)
+    library = _library_keys(db)
     guides = sorted(credit.items(), key=lambda x: -x[1])
     def _gname(k): return model.artists[k].name if k in model.artists else g.name(k)
     return {

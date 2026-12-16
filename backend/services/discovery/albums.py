@@ -24,7 +24,9 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from services.lidarr import album_match_score, norm_album
+from typing import Callable
+
+from services.lidarr import norm_album
 from services.taste.model import norm_artist
 
 FRESH_DAYS = 120
@@ -138,36 +140,32 @@ class Catalog:
         return (d or {}).get("albums") or []
 
 
-def _owned(title: str, owned: set[str]) -> bool:
-    n = norm_album(title)
-    if n in owned:
-        return True
-    return any(album_match_score(title, o) > 0 for o in owned)
+Owns = Callable[[str], bool]     # album title → already in the library?
 
 
-def entry_album(cat: Catalog, name: str, owned: set[str]) -> Optional[AlbumPick]:
+def entry_album(cat: Catalog, name: str, owns: Owns) -> Optional[AlbumPick]:
     for pick in cat.ranked_albums(name):
-        if not _owned(pick.title, owned):
+        if not owns(pick.title):
             return pick
     return None
 
 
-def gap_albums(cat: Catalog, name: str, owned: set[str], min_rel: float = 0.2,
+def gap_albums(cat: Catalog, name: str, owns: Owns, owned_count: int, min_rel: float = 0.2,
                limit: int = 2) -> list[AlbumPick]:
-    if not owned:
+    if not owned_count:
         return []          # you don't own anything by them → that's kindred territory
     out = []
     for pick in cat.ranked_albums(name):
         if pick.rel < min_rel:
             break
-        if not _owned(pick.title, owned):
+        if not owns(pick.title):
             out.append(pick)
             if len(out) >= limit:
                 break
     return out
 
 
-def fresh_albums(cat: Catalog, name: str, owned: set[str], today: Optional[date] = None,
+def fresh_albums(cat: Catalog, name: str, owns: Owns, today: Optional[date] = None,
                  days: int = FRESH_DAYS) -> list[AlbumPick]:
     today = today or datetime.utcnow().date()
     out = []
@@ -176,7 +174,7 @@ def fresh_albums(cat: Catalog, name: str, owned: set[str], today: Optional[date]
         if rtype not in ("album", "ep"):
             continue
         title = a.get("title") or ""
-        if is_bad_album(title) or _owned(title, owned):
+        if is_bad_album(title) or owns(title):
             continue
         try:
             released = date.fromisoformat((a.get("release_date") or "")[:10])

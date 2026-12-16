@@ -264,6 +264,15 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
   const [sending, setSending]     = useState(false)
   const [pinning, setPinning]     = useState(null)
   const [msg, setMsg]             = useState('')
+  const [lstatus, setLstatus]     = useState(null)
+  const [lchecking, setLchecking] = useState(false)
+
+  const checkLidarr = async () => {
+    setLchecking(true)
+    try { setLstatus(await api.get(`/api/discovery/${item.id}/lidarr-status`)) }
+    catch (err) { setLstatus({ state:'error', verdict: err?.message || 'Could not reach Lidarr' }) }
+    finally { setLchecking(false) }
+  }
 
   const handlePin = async () => {
     setPinning('pin')
@@ -290,10 +299,10 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
     setSending(true); setMsg('')
     try {
       const d = await api.post(`/api/discovery/${item.id}/send-to-lidarr`)
-      setMsg(d.ok ? '✓ Sent' : `✗ ${d.message || 'Failed'}`)
+      setMsg(d.ok ? `✓ ${d.message || 'Sent'}` : `✗ ${d.message || 'Failed'}`)
       if (d.ok) onSendToLidarr(item.id)
     } catch (err) { setMsg(`✗ ${err?.message || 'Network error'}`) }
-    finally { setSending(false); setTimeout(() => setMsg(''), 5000) }
+    finally { setSending(false); setTimeout(() => setMsg(''), 12000) }
   }
   const handleDelete = async () => {
     await api.delete(`/api/discovery/${item.id}`)
@@ -362,6 +371,14 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
             )}
           </div>
 
+          {/* What Lidarr said last time we asked */}
+          {item.lidarr_response && !item.arrived_at && (
+            <div className="text-[11px] mt-2 leading-snug"
+                 style={{ color: item.lidarr_sent ? 'var(--text-muted)' : '#fbbf24' }}>
+              {item.lidarr_sent ? 'Lidarr: ' : 'Lidarr request failed: '}{item.lidarr_response}
+            </div>
+          )}
+
           {/* Expand toggle */}
           <button onClick={() => setExpanded(v => !v)}
                   className="flex items-center gap-1 text-[10px] mt-2 transition-colors hover:opacity-80"
@@ -405,6 +422,13 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
                       style={{ background:'rgba(248,113,113,0.1)', border:'1px solid rgba(248,113,113,0.2)', color:'var(--danger)' }}>
                 {actioning==='rejected' ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
                 Reject
+              </button>
+              <button onClick={() => handleAction('owned')} disabled={!!actioning}
+                      title="Already in your library: never suggest this album again, and teach discovery this artist is yours"
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all disabled:opacity-40"
+                      style={{ background:'rgba(96,165,250,0.08)', border:'1px solid rgba(96,165,250,0.2)', color:'#60a5fa' }}>
+                {actioning==='owned' ? <Loader2 size={11} className="animate-spin" /> : <Disc3 size={11} />}
+                I have this
               </button>
               <button onClick={() => handleAction('snoozed')} disabled={!!actioning}
                       className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all disabled:opacity-40"
@@ -457,18 +481,49 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
       {/* Approved tab actions */}
       {activeTab === 'approved' && (
         <div className="flex flex-wrap gap-2 mt-3 pt-3" style={{ borderTop:'1px solid var(--border)' }}>
-          {!item.lidarr_sent && (
+          {(!item.lidarr_sent || (isAdmin && !item.arrived_at)) && (
             <button onClick={handleSend} disabled={sending}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all disabled:opacity-40"
                     style={{ background:'rgba(0,212,170,0.12)', border:'1px solid rgba(0,212,170,0.25)', color:'var(--accent)' }}>
               {sending ? <Loader2 size={11} className="animate-spin" /> : <Send size={11} />}
-              Send to Lidarr
+              {item.lidarr_sent ? 'Search again' : 'Send to Lidarr'}
+            </button>
+          )}
+          {item.lidarr_sent && !item.arrived_at && (
+            <button onClick={checkLidarr} disabled={lchecking}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all disabled:opacity-40"
+                    style={{ background:'rgba(255,255,255,0.05)', border:'1px solid var(--border)', color:'var(--text-secondary)' }}>
+              {lchecking ? <Loader2 size={11} className="animate-spin" /> : <Download size={11} />}
+              Lidarr status
             </button>
           )}
           {msg && <span className={`text-xs self-center ${msg.startsWith('✓') ? 'text-[var(--accent)]' : 'text-[var(--danger)]'}`}>{msg}</span>}
           <button onClick={handleDelete} className="ml-auto btn-ghost text-[11px]" style={{ color:'var(--text-muted)' }}>
             <Trash2 size={11} /> Remove
           </button>
+        </div>
+      )}
+
+      {lstatus && activeTab === 'approved' && (
+        <div className="mt-2 text-xs rounded-lg px-3 py-2 anim-scale-in space-y-1"
+             style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)',
+                      color: ['import_blocked','failed','not_monitored','not_in_lidarr','album_missing','error'].includes(lstatus.state)
+                        ? '#fbbf24' : 'var(--text-secondary)' }}>
+          <div>{lstatus.verdict}</div>
+          {lstatus.tracks && lstatus.tracks.total > 0 && (
+            <div style={{ color:'var(--text-muted)' }}>{lstatus.tracks.have} / {lstatus.tracks.total} tracks on disk</div>
+          )}
+          {(lstatus.queue || []).map((q, i) => (
+            <div key={i} style={{ color:'var(--text-muted)' }}>
+              Queue: {q.title}{q.quality ? ` · ${q.quality}` : ''}{q.progress != null ? ` · ${q.progress}%` : ''}
+              {q.messages?.length > 0 && <div style={{ color:'#fbbf24' }}>{q.messages.join(' · ')}</div>}
+            </div>
+          ))}
+          {(lstatus.history || []).slice(0, 3).map((h, i) => (
+            <div key={i} style={{ color:'var(--text-muted)' }}>
+              {h.date ? new Date(h.date).toLocaleString() : ''} · {h.event}{h.message ? ` — ${h.message}` : ''}
+            </div>
+          ))}
         </div>
       )}
 
