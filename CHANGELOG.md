@@ -19,6 +19,17 @@ _Nothing pending._
 
 ---
 
+## [1.5.2] — 2026-12-16
+
+### Fixed
+- `!!!` **Billboard Hot 100 works again**: billboard.com changed its chart layout, and the third-party `billboard.py` library we used to read it failed on every fetch (`Failed to parse metadata value: last`). The dashboard's Top 5/10 stopped updating and discovery lost its trending signal. JellyDJ now reads the chart with its own parser, which finds last week, peak and weeks-on-chart by their labels instead of by column position, so future layout changes are less likely to break it.
+- `~~` **Fewer Billboard requests**: the chart is cached for an hour. Discovery used to download the whole Hot 100 once per artist it checked, and now downloads it once.
+
+### Changed
+- `billboard.py` (installed from GitHub) is replaced by `beautifulsoup4` in backend requirements.
+
+---
+
 ## [1.5.1] — 2026-12-15
 
 ### Changed

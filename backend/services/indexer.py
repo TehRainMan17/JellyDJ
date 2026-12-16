@@ -1241,14 +1241,14 @@ def sync_billboard_chart(db: Session) -> dict:
     log.info("Billboard: fetching Hot 100...")
 
     try:
-        import billboard as bb
-        chart = bb.ChartData("hot-100")
+        from services.popularity.billboard_scraper import fetch_hot100
+        chart = fetch_hot100(force=True)
     except Exception as e:
         log.error(f"Billboard fetch failed: {e}")
         log_event(db, "index_error", f"Billboard chart fetch failed: {e}")
         return {"ok": False, "error": str(e)}
 
-    chart_date = getattr(chart, "date", None) or getattr(chart, "previousDate", None)
+    chart_date = chart.date
 
     # Build a lookup of normalised (artist, title) → jellyfin_item_id from library
     library_tracks = db.query(LibraryTrack).filter(LibraryTrack.missing_since.is_(None)).all()
@@ -1293,9 +1293,9 @@ def sync_billboard_chart(db: Session) -> dict:
             title=title,
             artist=artist,
             chart_score=chart_score,
-            weeks_on_chart=getattr(entry, "weeks", None),
-            peak_position=getattr(entry, "peakPos", None),
-            last_week_position=getattr(entry, "lastPos", None) or None,
+            weeks_on_chart=entry.weeks,
+            peak_position=entry.peak_pos,
+            last_week_position=entry.last_pos,
             jellyfin_item_id=jellyfin_id,
             fetched_at=now,
             chart_date=str(chart_date) if chart_date else None,

@@ -161,11 +161,9 @@ def test_musicbrainz(_: UserContext = Depends(require_admin)):
 @router.post("/billboard/test")
 def test_billboard(_: UserContext = Depends(require_admin)):
     try:
-        import billboard
-        chart = billboard.ChartData("hot-100")
-        if not chart:
-            raise Exception("Empty chart returned")
-        return {"ok": True, "message": f"Billboard Hot 100 fetched — #{1}: {chart[0].title} by {chart[0].artist}"}
+        from services.popularity.billboard_scraper import fetch_hot100
+        chart = fetch_hot100(force=True)
+        return {"ok": True, "message": f"Billboard Hot 100 fetched ({len(chart)} entries) — #1: {chart[0].title} by {chart[0].artist}"}
     except Exception as e:
         raise HTTPException(502, f"Billboard fetch failed: {str(e)}")
 

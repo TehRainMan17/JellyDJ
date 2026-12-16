@@ -39,7 +39,8 @@ Cached, pluggable popularity sources. 24h SQLite cache.
 | `spotify_adapter.py` | Spotify popularity scores (0–100). |
 | `lastfm_adapter.py` | Last.fm listener counts + tags. |
 | `musicbrainz_adapter.py` | MBIDs + fallback metadata. |
-| `billboard_adapter.py` | Hot 100 scraper. |
+| `billboard_adapter.py` | Hot 100 popularity adapter (trending tracks, artist chart presence). |
+| `billboard_scraper.py` | In-house billboard.com Hot 100 parser with 1h cache (replaced billboard.py). |
 
 ## Conventions
 

@@ -1,6 +1,7 @@
 """
-Billboard adapter — uses billboard.py. No API key required.
-Scrapes Billboard chart data.
+Billboard adapter — no API key required.
+Scrapes the Hot 100 via services.popularity.billboard_scraper (in-house parser;
+the old billboard.py library broke when billboard.com changed its markup).
 """
 import logging
 from typing import Optional
@@ -25,8 +26,8 @@ class BillboardAdapter(BasePopularityAdapter):
 
     def get_trending_tracks(self, limit: int = 50) -> list[TrendingTrack]:
         try:
-            import billboard
-            chart = billboard.ChartData("hot-100")
+            from .billboard_scraper import fetch_hot100
+            chart = fetch_hot100()
             tracks = []
             for entry in chart[:limit]:
                 # Rank 1 = score 100, rank 100 = score 1 (linear)
@@ -53,8 +54,8 @@ class BillboardAdapter(BasePopularityAdapter):
         Returns a 0–100 score based on how many entries and their ranks.
         """
         try:
-            import billboard
-            chart = billboard.ChartData("hot-100")
+            from .billboard_scraper import fetch_hot100
+            chart = fetch_hot100()  # cached — safe to call per artist
             score = 0.0
             for entry in chart:
                 if artist_name.lower() in entry.artist.lower():

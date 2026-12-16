@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# git needed for pip git+ installs (billboard-charts)
+# git kept for any pip git+ installs (billboard.py was removed in favour of an in-house scraper)
 RUN apt-get update && apt-get install -y --no-install-recommends git ffmpeg && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

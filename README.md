@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/release-v1.4.0-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.4.0" /></a>
+  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.5.2"><img src="https://img.shields.io/badge/release-v1.5.2-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.5.2" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/stargazers"><img src="https://img.shields.io/github/stars/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=5be6f5&labelColor=090b22&logoColor=5be6f5" alt="Stars" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/network/members"><img src="https://img.shields.io/github/forks/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=a28ffb&labelColor=090b22&logoColor=a28ffb" alt="Forks" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/issues"><img src="https://img.shields.io/github/issues/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=f87171&labelColor=090b22&logoColor=f87171" alt="Issues" /></a>
@@ -579,7 +579,7 @@ docker compose down -v
 ```
 
 **Billboard chart not loading**
-The first load scrapes Billboard's website and takes ~10 seconds. If it fails, check that your Docker host has outbound internet access.
+Billboard has no official API, so JellyDJ reads the public Hot 100 page with its own parser. The first load takes ~10 seconds. If it fails, check that your Docker host has outbound internet access, then use **Test** on the Connections page. The error there says whether billboard.com was unreachable or its page layout changed. Until a refresh succeeds, the dashboard keeps showing the last chart it fetched.
 
 **Playlists not appearing in Jellyfin**
 Make sure the Jellyfin API key has write permissions and that at least one library scan has completed successfully.

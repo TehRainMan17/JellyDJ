@@ -161,7 +161,7 @@ Daemon-thread jobs use `_job_stale_watchdog()` (line 261) to reset `JobState` ro
 | Spotify | Popularity scores 0–100 |
 | MusicBrainz | MBIDs, fallback metadata |
 | Lidarr | Sends approved discovery albums for download |
-| Billboard | Hot 100 scraper (`services/popularity/billboard_adapter.py`) |
+| Billboard | Hot 100 scraper (`services/popularity/billboard_scraper.py`, used by `billboard_adapter.py`) |
 | yt-dlp | YouTube ripping + Tidal/YT Music playlist fetching |
 
 ---

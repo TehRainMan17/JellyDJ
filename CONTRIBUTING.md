@@ -35,7 +35,8 @@ jellydj/
 │           ├── lastfm_adapter.py
 │           ├── spotify_adapter.py
 │           ├── musicbrainz_adapter.py
-│           └── billboard_adapter.py
+│           ├── billboard_adapter.py
+│           └── billboard_scraper.py   In-house Hot 100 parser
 └── frontend/               React + Tailwind + Vite
     ├── src/
     │   ├── App.jsx          Root router
