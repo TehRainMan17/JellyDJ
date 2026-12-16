@@ -195,6 +195,15 @@ class DiscoveryQueueItem(Base):
     actioned_at = Column(DateTime, nullable=True)
     auto_queued = Column(Boolean, default=False, nullable=False)
     auto_skip = Column(Boolean, default=False, nullable=False)
+    # v15: Discovery Engine v3 — which lane produced it, the evidence behind it,
+    # and what actually happened once the album landed in the library.
+    lane = Column(String, nullable=True)              # kindred | gap | fresh | legacy
+    evidence = Column(Text, nullable=True)            # JSON: seeds, hops, match, ...
+    arrived_at = Column(DateTime, nullable=True)      # first library sighting
+    outcome = Column(String, nullable=True)           # waiting | loved | liked | meh | ignored | never_arrived
+    outcome_score = Column(Float, nullable=True)      # 0..1 (learning signal)
+    outcome_plays = Column(Integer, nullable=True)
+    outcome_at = Column(DateTime, nullable=True)
 
 
 class PlaylistRun(Base):

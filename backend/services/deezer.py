@@ -187,3 +187,28 @@ def popularity_ranks(db: Session) -> dict[tuple[str, str], float]:
             if k not in out:
                 out[k] = round(100.0 * (1 - i / max(n, 10)), 1)
     return out
+
+
+def resolve_track_album(artist: str, title: str,
+                        fetch: Callable[[str, dict], Optional[dict]] = _default_fetch) -> str:
+    """
+    Which album is this song on?  Used when a request names a track but not
+    an album (Billboard chart entries).  Prefers a real album over the
+    same-named single release; returns "" when unsure.
+    """
+    found = fetch("/search", {"q": f'artist:"{artist}" track:"{title}"', "limit": 15})
+    rows = (found or {}).get("data") or []
+    want_artist, want_title = _norm(artist), norm_title(title)
+    albums: list[str] = []
+    for r in rows:
+        if _norm((r.get("artist") or {}).get("name", "")) != want_artist:
+            continue
+        if norm_title(r.get("title", "")) != want_title:
+            continue
+        alb = ((r.get("album") or {}).get("title") or "").strip()
+        if alb and alb not in albums:
+            albums.append(alb)
+    if not albums:
+        return ""
+    full = [a for a in albums if norm_title(a) != want_title]
+    return full[0] if full else albums[0]

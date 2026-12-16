@@ -225,26 +225,10 @@ async def _send_album_to_lidarr(
                 meta_profiles = mp_resp.json()
                 metadata_profile_id = meta_profiles[0]["id"] if meta_profiles else 1
 
-                # Strip all album monitoring from the lookup payload
-                safe_artist = {**lidarr_artist}
-                if "albums" in safe_artist:
-                    safe_artist["albums"] = [
-                        {**alb, "monitored": False}
-                        for alb in safe_artist["albums"]
-                    ]
-
-                add_payload = {
-                    **safe_artist,
-                    "qualityProfileId": quality_profile_id,
-                    "metadataProfileId": metadata_profile_id,
-                    "rootFolderPath": root_path,
-                    "monitored": True,
-                    "monitor": "none",
-                    "addOptions": {
-                        "monitor": "none",
-                        "searchForMissingAlbums": False,
-                    },
-                }
+                # Nothing monitored, new releases ignored (services/lidarr.py)
+                from services.lidarr import safe_add_payload
+                add_payload = safe_add_payload(lidarr_artist, quality_profile_id,
+                                               metadata_profile_id, root_path)
                 add_resp = await client.post(
                     f"{base_url}/api/v1/artist", headers=headers, json=add_payload
                 )
@@ -292,45 +276,13 @@ async def _send_album_to_lidarr(
                 clean_album = ""
             target = clean_album.lower().strip()
 
-            def _album_score(alb: dict) -> float:
-                raw_title  = alb.get("title", "").lower().strip()
-                norm_title = _norm_album(alb.get("title", ""))
-                norm_tgt   = _norm_album(clean_album)
-                if not target:
-                    return 0.0
-                # Exact match on raw or normalised forms
-                if raw_title == target or norm_title == norm_tgt:
-                    return 1.0
-                # Normalised substring containment (handles "(1st album)", "(Remastered)", etc.)
-                if norm_tgt and norm_title and (norm_tgt in norm_title or norm_title in norm_tgt):
-                    # Prefer titles that are closer in length after normalisation
-                    return 0.95 - abs(len(norm_title) - len(norm_tgt)) * 0.01
-                # Raw substring containment (fallback for titles that survive normalisation)
-                if target in raw_title:
-                    return 0.85 - (len(raw_title) - len(target)) * 0.01
-                if raw_title in target:
-                    return 0.75
-                # Word-overlap on normalised tokens
-                t_words = set(norm_tgt.split())
-                a_words = set(norm_title.split())
-                overlap = len(t_words & a_words)
-                if t_words and a_words and overlap:
-                    return 0.5 + (overlap / max(len(t_words), len(a_words))) * 0.3
-                return 0.0
-
-            match = None
-            if target:
-                scored = [(alb, _album_score(alb)) for alb in albums]
-                scored.sort(key=lambda x: x[1], reverse=True)
-                best_score = scored[0][1]
-                match = scored[0][0] if best_score > 0.3 else None
-                if match:
-                    log.info("Import: album match '%s' (score=%.2f) for target '%s'",
-                             match.get("title"), best_score, album)
-                else:
-                    log.info("Import: no album matched for '%s' (best score=%.2f), available: %s",
-                             album, best_score,
-                             [a.get("title") for a in albums[:5]])
+            from services.lidarr import pick_album
+            match = pick_album(albums, clean_album) if target else None
+            if match:
+                log.info("Import: album match '%s' for target '%s'", match.get("title"), album)
+            elif target:
+                log.info("Import: no strict album match for '%s', available: %s",
+                         album, [a.get("title") for a in albums[:5]])
 
             if not match:
                 log.warning("Import: no specific album match for '%s' by '%s' — skipping (will not download random album)", album, artist)
@@ -1132,26 +1084,10 @@ async def add_missing_artists(
                             log.info("Import: '%s' already in Lidarr (foreignId match), skipping", artist_name)
                             continue
 
-                        # Strip all album monitoring from the lookup payload
-                        safe_artist = {**lidarr_artist}
-                        if "albums" in safe_artist:
-                            safe_artist["albums"] = [
-                                {**alb, "monitored": False}
-                                for alb in safe_artist["albums"]
-                            ]
-
-                        add_payload = {
-                            **safe_artist,
-                            "qualityProfileId": quality_profile_id,
-                            "metadataProfileId": metadata_profile_id,
-                            "rootFolderPath": root_path,
-                            "monitored": True,
-                            "monitor": "none",
-                            "addOptions": {
-                                "monitor": "none",
-                                "searchForMissingAlbums": False,
-                            },
-                        }
+                        # Nothing monitored, new releases ignored (services/lidarr.py)
+                        from services.lidarr import safe_add_payload
+                        add_payload = safe_add_payload(lidarr_artist, quality_profile_id,
+                                                       metadata_profile_id, root_path)
                         add_resp = await client.post(
                             f"{base_url}/api/v1/artist", headers=headers, json=add_payload
                         )

@@ -664,6 +664,11 @@ async def _run_discovery_refresh():
             db2.close()
 
     try:
+        _set_discovery_state(phase="Learning from past picks + exploring the music map",
+                             detail="Outcome tracking and frontier crawl")
+        from services.discovery.engine import prepare_run
+        await asyncio.to_thread(prepare_run, [u.jellyfin_user_id for u in users])
+
         for idx, user in enumerate(users):
             _set_discovery_state(
                 phase=f"Refreshing queue for {user.username}",
@@ -762,6 +767,8 @@ async def _run_auto_download(bypass_cooldown: bool = False, update_timestamp: bo
             try:
                 users_for_refresh = db.query(ManagedUser).filter_by(has_activated=True).all()
                 from routers.discovery import _populate_queue_for_user
+                from services.discovery.engine import prepare_run
+                await asyncio.to_thread(prepare_run, [u.jellyfin_user_id for u in users_for_refresh])
                 for u in users_for_refresh:
                     try:
                         added = await _populate_queue_for_user(u.jellyfin_user_id, db, limit=s.discovery_items_per_run)

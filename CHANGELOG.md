@@ -19,6 +19,29 @@ _Nothing pending._
 
 ---
 
+## [1.6.0] — 2026-12-16
+
+### Fixed
+- `!!!` **Lidarr only downloads the album you asked for.** When JellyDJ added an artist to Lidarr, it set them to monitor *future* releases. Lidarr then grabbed every new album those artists released, even with auto-download off. The playlist importer had the same problem in a quieter way: it never set "Monitor New Albums", and Lidarr's default for that is *All*. Every request now adds the artist with nothing monitored and new releases ignored, then monitors and searches only the one matched album. If the album can't be matched exactly, nothing is requested. JellyDJ used to fall back to "the artist's first album" or search the whole artist.
+- `~~` **Billboard "download" grabs the song's album.** Chart entries have no album, so the old code downloaded whatever album Lidarr listed first. JellyDJ now looks up which album the song is on (Deezer) and requests that one, or tells you it couldn't.
+- `~~` **Discovery endpoints require sign-in.** `/api/discovery/populate`, delete, purge-duplicates, auto-status and the debug endpoints had no authentication.
+- Discovery queue sorted scores as text ("9.5" above "85"); it now sorts them as numbers.
+- Discovery refresh fetched every Lidarr artist's albums one by one; it now uses a single request. Unmonitored, never-downloaded albums of artists already in Lidarr are no longer treated as "already have it".
+
+### Added
+- `!!!` **Discovery Engine v3: suggestions that learn what you love.** Replaces "popular, near your genres" (75% of the old score was popularity) with three lanes:
+  - **New artist**: your Taste Engine love scores spread through the combined Last.fm + Deezer similarity graph. Artists that *several* favourites point to rise to the top. Global hubs that everyone is "similar" to are discounted. Neighbours of artists you skip or rejected sink. Each card says why ("3 of your favourites point here: …").
+  - **Fill the gap**: the most-played albums you don't own from artists you love.
+  - **New release**: new albums and EPs from artists you love, so you get the new albums you want without Lidarr grabbing everything.
+- `!!!` **Outcome learning.** Every album JellyDJ requests is tracked after it lands in Jellyfin and judged as *loved*, *liked*, *mostly skipped* or *not played*. Those results set each lane's expected hit rate, which decides how the queue is split, and how much say each favourite gets as a guide. Previously, requested items were **deleted** from the queue on every refresh, so nothing could be learned from them.
+- `!!!` **Frontier crawler.** Each refresh spends a small API budget (≈25 artists) expanding only the most promising unexplored artists on your music map. That reaches artists two and three steps from your library without crawling everything. It also refreshes the catalogues of your most-loved artists so new releases are noticed.
+- `~~` **"How discovery is learning" panel** on the Discovery page: hit rate per lane, recent delivered albums with their outcomes, your best and least reliable "guide" artists, and how much of the music map is explored.
+- `~~` **Lidarr new-release safety check** (admin, same panel): lists Lidarr artists still set to auto-download every new release and turns that off in one click. Albums already wanted stay wanted.
+- `~~` Lane and outcome badges on queue cards; "Why this?" shows which favourites led to a pick.
+- **Refresh Recs** shows the server's real progress and waits for the run to finish. It used to guess from the pending count.
+
+---
+
 ## [1.5.2] — 2026-12-16
 
 ### Fixed

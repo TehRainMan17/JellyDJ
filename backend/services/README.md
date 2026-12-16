@@ -23,7 +23,9 @@ Business logic. Routers call into here. **Services never create DB sessions** �
 | `playlist_utils.py` | 154 | Shared filters: excluded items, cooled-down artists, holiday exclusions. |
 | `playlist_writer.py` | 169 | Async httpx wrappers around Jellyfin playlist API. |
 | `prefab_seeder.py` | 584 | Seeds + migrates the four hardcoded system templates (v7/v8/v11/v13). |
-| `recommender.py` | 1,642 | Main recommendation engine. Four paths (A–D) for library + new-album recommendations. |
+| `recommender.py` | 1,642 | Main recommendation engine. Library-track scoring, plus the legacy album paths (A–E), now used only to top up a cold-start discovery queue. |
+| `discovery/` | — | Discovery Engine v3: `graph.py` (Last.fm + Deezer similarity graph, personalised walk), `signals.py` (taste seeds, outcome judging, lane posteriors, guide credit), `albums.py` (entry / gap / fresh album choice), `engine.py` (lanes + Thompson allocation, `prepare_run`, `report`), `frontier.py` (budgeted best-first crawl). |
+| `lidarr.py` | — | Lidarr request contract: strict album matching, safe artist-add payload (nothing monitored, `monitorNewItems=none`), new-release audit/cleanup. All Lidarr writes go through it. |
 | `scoring_engine.py` | 1,297 | Per-user `TrackScore` computation (affinity + popularity + recency + novelty − cooldowns). |
 | `popularity/` | — | Pluggable popularity adapters. |
 

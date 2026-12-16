@@ -4,7 +4,7 @@ import { useAuth } from '../contexts/AuthContext.jsx'
 import {
   Telescope, RefreshCw, Check, X, Clock, Send, Loader2, Music2,
   ChevronDown, ChevronUp, Trash2, Download, Pin, PinOff, ShieldAlert,
-  Sparkles, Filter, History,
+  Sparkles, Filter, History, Brain, Users, Disc3, Radio, ShieldCheck, Heart,
 } from 'lucide-react'
 
 import { toUtcIso as utc } from '../lib/dateUtils.js'
@@ -40,6 +40,220 @@ function StatusPill({ status, lidarrSent }) {
           style={{ background:`${cfg.color}15`, color:cfg.color, border:`1px solid ${cfg.color}30` }}>
       {cfg.label}
     </span>
+  )
+}
+
+const LANES = {
+  kindred: { label:'New artist',     color:'#a78bfa', icon:Users,  hint:'Several artists you love point here' },
+  gap:     { label:'Fill the gap',   color:'#60a5fa', icon:Disc3,  hint:'A loved album you don\'t own yet' },
+  fresh:   { label:'New release',    color:'#34d399', icon:Radio,  hint:'Just released by an artist you love' },
+}
+
+const OUTCOMES = {
+  loved:         { label:'Loved it',        color:'var(--accent)' },
+  liked:         { label:'Liked it',        color:'#34d399' },
+  meh:           { label:'Mostly skipped',  color:'#fbbf24' },
+  ignored:       { label:'Not played',      color:'var(--text-muted)' },
+  waiting:       { label:'Listening…',      color:'#60a5fa' },
+  never_arrived: { label:'Never arrived',   color:'var(--danger)' },
+}
+
+function LaneBadge({ lane }) {
+  const cfg = LANES[lane]
+  if (!cfg) return null
+  const Icon = cfg.icon
+  return (
+    <span title={cfg.hint} className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium"
+          style={{ background:`${cfg.color}14`, color:cfg.color, border:`1px solid ${cfg.color}30` }}>
+      <Icon size={9} /> {cfg.label}
+    </span>
+  )
+}
+
+function OutcomeBadge({ item }) {
+  if (!item.lidarr_sent) return null
+  const cfg = OUTCOMES[item.outcome || 'waiting']
+  if (!cfg) return null
+  return (
+    <span className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-semibold"
+          style={{ background:`${cfg.color}14`, color:cfg.color, border:`1px solid ${cfg.color}30` }}>
+      {item.outcome === 'loved' && <Heart size={9} />}
+      {cfg.label}{item.outcome_plays ? ` · ${item.outcome_plays} plays` : ''}
+    </span>
+  )
+}
+
+function SeedChips({ evidence }) {
+  const seeds = (evidence?.seeds || []).filter(s => s.share >= 0.08)
+  if (seeds.length === 0) return null
+  return (
+    <div className="flex flex-wrap gap-1 mt-2">
+      {seeds.map(s => (
+        <span key={s.key || s.name} className="text-[10px] px-2 py-0.5 rounded-full"
+              style={{ background:'rgba(0,212,170,0.08)', color:'var(--accent)', border:'1px solid rgba(0,212,170,0.2)' }}>
+          {s.name}{s.via ? ` → ${s.via}` : ''} · {Math.round(s.share * 100)}%
+        </span>
+      ))}
+    </div>
+  )
+}
+
+// ── Learning panel ─────────────────────────────────────────────────────────────
+function LearningPanel({ isAdmin }) {
+  const [open, setOpen]       = useState(false)
+  const [data, setData]       = useState(null)
+  const [risk, setRisk]       = useState(null)     // { count, artists }
+  const [riskBusy, setRiskBusy] = useState(false)
+  const [riskMsg, setRiskMsg] = useState('')
+
+  useEffect(() => {
+    if (open && !data) api.get('/api/discovery/engine').then(setData).catch(() => setData({ error:true }))
+  }, [open, data])
+
+  const checkLidarr = async () => {
+    setRiskBusy(true); setRiskMsg('')
+    try { setRisk(await api.get('/api/discovery/lidarr/new-release-monitoring')) }
+    catch (e) { setRiskMsg(`✗ ${e?.message || 'Could not reach Lidarr'}`) }
+    finally { setRiskBusy(false) }
+  }
+  const stopAll = async () => {
+    setRiskBusy(true); setRiskMsg('')
+    try {
+      const r = await api.post('/api/discovery/lidarr/stop-new-release-monitoring', {})
+      setRiskMsg(`✓ ${r.changed} artist${r.changed === 1 ? '' : 's'} will no longer auto-download new releases`)
+      setRisk(await api.get('/api/discovery/lidarr/new-release-monitoring'))
+    } catch (e) { setRiskMsg(`✗ ${e?.message || 'Failed'}`) }
+    finally { setRiskBusy(false) }
+  }
+
+  return (
+    <div className="card anim-fade-up" style={{ animationDelay:'30ms' }}>
+      <button onClick={() => setOpen(v => !v)} className="w-full flex items-center gap-2 text-left">
+        <Brain size={15} style={{ color:'var(--accent)' }} />
+        <span className="text-sm font-semibold flex-1" style={{ color:'var(--text-primary)' }}>How discovery is learning</span>
+        {open ? <ChevronUp size={14} style={{ color:'var(--text-muted)' }} /> : <ChevronDown size={14} style={{ color:'var(--text-muted)' }} />}
+      </button>
+
+      {open && (
+        <div className="mt-3 space-y-4 anim-scale-in">
+          {!data ? <div className="skeleton h-24 rounded-xl" /> : data.error ? (
+            <div className="text-xs" style={{ color:'var(--danger)' }}>Couldn't load the engine report.</div>
+          ) : (
+            <>
+              {/* Lanes */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {Object.entries(LANES).map(([key, cfg]) => {
+                  const l = data.lanes?.[key] || {}
+                  const pct = Math.round((l.mean || 0) * 100)
+                  const Icon = cfg.icon
+                  return (
+                    <div key={key} className="rounded-xl px-3 py-2" style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)' }}>
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color:cfg.color }}>
+                        <Icon size={11} /> {cfg.label}
+                      </div>
+                      <div className="text-lg font-bold font-mono mt-1" style={{ color:'var(--text-primary)' }}>{pct}%</div>
+                      <div className="h-1 rounded-full mt-1 overflow-hidden" style={{ background:'var(--bg-overlay)' }}>
+                        <div className="h-full rounded-full" style={{ width:`${pct}%`, background:cfg.color }} />
+                      </div>
+                      <div className="text-[10px] mt-1" style={{ color:'var(--text-muted)' }}>
+                        expected hit rate · {l.outcomes || 0} judged{l.rejected ? ` · ${l.rejected} rejected` : ''}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+              <div className="text-[11px]" style={{ color:'var(--text-muted)' }}>
+                Each refresh splits the queue between these lanes by sampling their hit rates.
+                An album counts as a hit when you actually play it after it arrives,
+                so the lanes that keep landing get more slots.
+              </div>
+
+              {/* Guides */}
+              {(data.best_guides?.length > 0 || data.weak_guides?.length > 0) && (
+                <div className="text-xs space-y-1">
+                  {data.best_guides?.length > 0 && (
+                    <div style={{ color:'var(--text-secondary)' }}>
+                      <span style={{ color:'var(--accent)', fontWeight:600 }}>Great guides:</span>{' '}
+                      {data.best_guides.map(g => g.name).join(', ')}
+                    </div>
+                  )}
+                  {data.weak_guides?.length > 0 && (
+                    <div style={{ color:'var(--text-secondary)' }}>
+                      <span style={{ color:'#fbbf24', fontWeight:600 }}>Less reliable guides:</span>{' '}
+                      {data.weak_guides.map(g => g.name).join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Map */}
+              <div className="text-[11px] flex flex-wrap gap-x-4 gap-y-1" style={{ color:'var(--text-muted)' }}>
+                <span><b style={{ color:'var(--text-secondary)' }}>{data.map?.artists_known?.toLocaleString()}</b> artists on the map</span>
+                <span><b style={{ color:'var(--text-secondary)' }}>{data.map?.beyond_library?.toLocaleString()}</b> beyond your library</span>
+                <span><b style={{ color:'var(--text-secondary)' }}>{data.map?.connections?.toLocaleString()}</b> similarity links</span>
+              </div>
+
+              {/* Recent outcomes */}
+              {data.recent?.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold" style={{ color:'var(--text-secondary)' }}>Recently delivered</div>
+                  {data.recent.slice(0, 8).map(r => (
+                    <div key={r.id} className="flex items-center gap-2 text-xs">
+                      <span className="truncate flex-1" style={{ color:'var(--text-primary)' }}>
+                        {r.artist_name} <span style={{ color:'var(--text-muted)' }}>— {r.album_name}</span>
+                      </span>
+                      <OutcomeBadge item={{ lidarr_sent:true, outcome:r.outcome, outcome_plays:r.plays }} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Lidarr safety */}
+          {isAdmin && (
+            <div className="rounded-xl px-3 py-2 space-y-2" style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)' }}>
+              <div className="flex items-center gap-2">
+                <ShieldCheck size={13} style={{ color:'var(--accent)' }} />
+                <span className="text-xs font-semibold flex-1" style={{ color:'var(--text-primary)' }}>Lidarr new-release safety</span>
+                <button onClick={checkLidarr} disabled={riskBusy} className="btn-ghost text-[11px]">
+                  {riskBusy && !risk ? <Loader2 size={11} className="animate-spin" /> : 'Check'}
+                </button>
+              </div>
+              <div className="text-[11px]" style={{ color:'var(--text-muted)' }}>
+                JellyDJ now only ever requests the one album you approve. Artists added before this change
+                may still be set to grab every new release automatically.
+              </div>
+              {risk && (
+                risk.count === 0 ? (
+                  <div className="text-[11px]" style={{ color:'var(--accent)' }}>✓ No Lidarr artists auto-download new releases.</div>
+                ) : (
+                  <>
+                    <div className="text-[11px]" style={{ color:'#fbbf24' }}>
+                      {risk.count} artist{risk.count === 1 ? '' : 's'} will auto-download new releases:{' '}
+                      <span style={{ color:'var(--text-secondary)' }}>
+                        {risk.artists.slice(0, 12).map(a => a.artist_name).join(', ')}{risk.count > 12 ? `, +${risk.count - 12} more` : ''}
+                      </span>
+                    </div>
+                    <button onClick={stopAll} disabled={riskBusy}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold disabled:opacity-40"
+                            style={{ background:'rgba(251,191,36,0.1)', border:'1px solid rgba(251,191,36,0.25)', color:'#fbbf24' }}>
+                      {riskBusy ? <Loader2 size={10} className="animate-spin" /> : <ShieldCheck size={10} />}
+                      Stop new-release downloads for all {risk.count}
+                    </button>
+                    <div className="text-[10px]" style={{ color:'var(--text-muted)' }}>
+                      Sets "Monitor New Albums" to None in Lidarr. Albums already wanted stay wanted.
+                      New releases from artists you love still come through the New release lane, which you approve.
+                    </div>
+                  </>
+                )
+              )}
+              {riskMsg && <div className={`text-[11px] ${riskMsg.startsWith('✓') ? 'text-[var(--accent)]' : 'text-[var(--danger)]'}`}>{riskMsg}</div>}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -126,6 +340,8 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
 
           {/* Badges */}
           <div className="flex flex-wrap gap-1.5 mt-2">
+            <LaneBadge lane={item.lane} />
+            <OutcomeBadge item={item} />
             {item.username && (
               <span className="text-[10px] px-2 py-0.5 rounded-full font-medium"
                     style={{ background:'rgba(96,165,250,0.1)', color:'#60a5fa', border:'1px solid rgba(96,165,250,0.2)' }}>
@@ -158,7 +374,8 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
             <div className="mt-2 text-xs rounded-lg px-3 py-2 anim-scale-in"
                  style={{ background:'var(--bg-elevated)', color:'var(--text-secondary)', border:'1px solid var(--border)' }}>
               {item.why || 'No reason provided.'}
-              {item.source_artist && item.source_artist !== item.artist_name && (
+              <SeedChips evidence={item.evidence} />
+              {item.source_artist && item.source_artist !== item.artist_name && !(item.evidence?.seeds?.length) && (
                 <div className="mt-1" style={{ color:'var(--text-muted)' }}>
                   Based on: <span style={{ color:'var(--accent)' }}>{item.source_artist}</span>
                 </div>
@@ -328,18 +545,19 @@ export default function DiscoveryQueue() {
   const [popResult, setPopResult]   = useState(null)  // { ok, text }
   const [popPhase, setPopPhase]     = useState(0)     // cycles through status messages
   const [popFound, setPopFound]     = useState(0)     // items found so far
+  const [serverPhase, setServerPhase] = useState('')  // live phase from the backend
   const pollRef                     = useRef(null)
   const phaseRef                    = useRef(null)
 
   // Status messages that cycle during the run so it never looks frozen
   const POP_PHASES = [
-    'Analysing your taste profile…',
-    'Finding missing albums from artists you love…',
-    'Following similarity chains from your top artists…',
-    'Checking globally popular artists not yet in your library…',
-    'Running genre centrality analysis…',
-    'Scoring and ranking candidates…',
-    'Filtering duplicates and deduplicating with your library…',
+    'Checking how past picks landed…',
+    'Exploring the edges of your music map…',
+    'Following where your favourite artists converge…',
+    'Looking for loved albums missing from your library…',
+    'Checking for new releases from artists you love…',
+    'Balancing lanes by what has worked for you…',
+    'Filtering duplicates and checking Lidarr…',
     'Almost there — finalising recommendations…',
   ]
 
@@ -361,41 +579,38 @@ export default function DiscoveryQueue() {
       return
     }
 
-    // Cycle through phase messages every 4s so it never looks frozen
+    // Cycle through phase messages every 4s until the server reports its own phase
     phaseRef.current = setInterval(() => {
       setPopPhase(p => (p + 1) % POP_PHASES.length)
     }, 4000)
 
-    // Poll counts every 3s — stop when count stabilises for 2 consecutive checks
-    let lastCount = 0
-    let stableRounds = 0
+    // Poll the real job status. Done = we saw it running and now it isn't
+    // (or it never showed as running within 20s, e.g. it finished instantly).
+    let sawRunning = false
     const startTime = Date.now()
-    const MAX_WAIT_MS = 3 * 60 * 1000  // 3 min hard stop
+    const MAX_WAIT_MS = 10 * 60 * 1000
 
     pollRef.current = setInterval(async () => {
       try {
-        const c = await api.get('/api/discovery/counts')
-        const pending = c.pending || 0
-        setPopFound(pending)
-
+        const st = await api.get('/api/automation/trigger/discovery/status')
         const elapsed = Date.now() - startTime
-        if (pending > 0 && pending === lastCount) {
-          stableRounds++
-        } else {
-          stableRounds = 0
+        if (st.running) {
+          sawRunning = true
+          setServerPhase(st.phase || '')
+          if (st.items_added) setPopFound(st.items_added)
+          return
         }
-        lastCount = pending
-
-        // Done when stable for 2 rounds (6s) or hard timeout
-        if ((stableRounds >= 2 && elapsed > 10000) || elapsed > MAX_WAIT_MS) {
+        if (sawRunning || elapsed > 20000 || elapsed > MAX_WAIT_MS) {
           stopPolling()
-          setPopulating(false)
-          setPopResult({ ok: true, text: `Found ${pending} recommendation${pending !== 1 ? 's' : ''}` })
+          setPopulating(false); setServerPhase('')
+          const c = await api.get('/api/discovery/counts').catch(() => ({}))
+          if (st.error) setPopResult({ ok:false, text: st.error })
+          else setPopResult({ ok:true, text: st.detail || `${c.pending || 0} recommendations ready` })
           fetchItems(activeTab); fetchCounts()
           setTimeout(() => setPopResult(null), 10000)
         }
       } catch (_) { /* ignore transient poll errors */ }
-    }, 3000)
+    }, 2500)
   }
 
   // Clean up polling on unmount
@@ -416,7 +631,7 @@ export default function DiscoveryQueue() {
             Discovery Queue
           </h1>
           <p className="text-sm mt-1" style={{ color:'var(--text-secondary)' }}>
-            {isAdmin ? 'Album recommendations ranked by affinity and novelty' : 'Your personal album recommendations'}
+            {isAdmin ? 'Albums picked from where your taste converges, what you\'re missing, and what\'s new' : 'Your personal album recommendations'}
           </p>
         </div>
         {isAdmin && (
@@ -439,7 +654,7 @@ export default function DiscoveryQueue() {
             </div>
             {popFound > 0 && (
               <span className="text-[10px] font-mono font-bold" style={{ color:'var(--accent)', opacity:0.8 }}>
-                {popFound} found
+                +{popFound} added
               </span>
             )}
           </div>
@@ -448,7 +663,7 @@ export default function DiscoveryQueue() {
             <div className="anim-progress-bar h-full rounded-full" style={{ background:'var(--accent)', opacity:0.7 }} />
           </div>
           <div className="text-[10px] transition-all" style={{ color:'var(--text-muted)', minHeight: '1em' }}>
-            {POP_PHASES[popPhase]}
+            {serverPhase && !serverPhase.startsWith('Starting') ? serverPhase : POP_PHASES[popPhase]}
           </div>
         </div>
       )}
@@ -464,6 +679,8 @@ export default function DiscoveryQueue() {
           </span>
         </div>
       )}
+
+      <LearningPanel isAdmin={isAdmin} />
 
       {/* Tabs */}
       <div className="tab-bar anim-fade-up" style={{ animationDelay:'50ms' }}>

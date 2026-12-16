@@ -158,6 +158,14 @@ NEW_COLUMNS: list[tuple[str, str, str, str]] = [
     ("refresh_tokens", "long_session", "BOOLEAN", "0"),
     # v14: Taste Engine — Smart Mixes pushed to Jellyfin as playlists
     ("automation_settings", "smart_mix_push_enabled", "BOOLEAN", "1"),
+    # v15: Discovery Engine v3 — lanes, evidence and outcome learning
+    ("discovery_queue", "lane",          "VARCHAR",  "NULL"),
+    ("discovery_queue", "evidence",      "TEXT",     "NULL"),
+    ("discovery_queue", "arrived_at",    "DATETIME", "NULL"),
+    ("discovery_queue", "outcome",       "VARCHAR",  "NULL"),
+    ("discovery_queue", "outcome_score", "REAL",     "NULL"),
+    ("discovery_queue", "outcome_plays", "INTEGER",  "NULL"),
+    ("discovery_queue", "outcome_at",    "DATETIME", "NULL"),
 ]
 
 

@@ -8,6 +8,7 @@ Manages the flow:
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import Optional
@@ -42,63 +43,59 @@ def _get_lidarr_creds(db: Session) -> tuple[str, str]:
     return row.base_url.rstrip("/"), decrypt(row.api_key_encrypted)
 
 
-async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_key: str) -> dict:
+async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_key: str,
+                          transport=None, sleep=None) -> dict:
     """
-    Search Lidarr for the artist, then add them for monitoring and trigger album search.
-    Returns a result dict with ok/message.
+    Request exactly ONE album from Lidarr.  See services/lidarr.py for the
+    contract: no album → no request; new artists are added with nothing
+    monitored and monitorNewItems=none; the album must match strictly; only
+    an AlbumSearch for that album is ever triggered.
 
-    Handles three cases:
-    - Artist not in Lidarr: add them, then search for the specific album
-    - Artist already in Lidarr: skip add, go straight to album search
-    - No specific album: just ensure artist is monitored
+    Returns {"ok", "message", "album_name"}.  ok=False leaves the queue item
+    unsent so it can be retried or fixed.
     """
-    headers = {"X-Api-Key": api_key}
     import asyncio
+    from services.lidarr import pick_album, safe_add_payload
 
-    # Longer timeout — RefreshArtist + retries can take 15-20s
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        # Step 1: search for artist in Lidarr
-        search_resp = await client.get(
-            f"{base_url}/api/v1/artist/lookup",
-            headers=headers,
-            params={"term": artist_name},
-        )
+    sleep = sleep or asyncio.sleep
+    headers = {"X-Api-Key": api_key}
+
+    if not (album_name or "").strip():
+        return {"ok": False, "album_name": "",
+                "message": f"No album specified for '{artist_name}' — JellyDJ only requests "
+                           f"specific albums, never whole artists"}
+
+    async with httpx.AsyncClient(timeout=60.0, transport=transport) as client:
+        # Step 1: look the artist up
+        search_resp = await client.get(f"{base_url}/api/v1/artist/lookup",
+                                       headers=headers, params={"term": artist_name})
         search_resp.raise_for_status()
         results = search_resp.json()
-
         if not results:
-            return {"ok": False, "message": f"Artist '{artist_name}' not found in Lidarr lookup"}
+            return {"ok": False, "album_name": "",
+                    "message": f"Artist '{artist_name}' not found in Lidarr lookup"}
 
         artist = results[0]
         foreign_artist_id = artist.get("foreignArtistId")
         artist_name_found = artist.get("artistName", artist_name)
 
-        # Step 2: check if already added
-        existing_resp = await client.get(
-            f"{base_url}/api/v1/artist",
-            headers=headers,
-        )
+        # Step 2: already in Lidarr?
+        existing_resp = await client.get(f"{base_url}/api/v1/artist", headers=headers)
         existing_resp.raise_for_status()
-        existing = existing_resp.json()
-        existing_map = {a.get("foreignArtistId"): a for a in existing}
-
+        existing_map = {a.get("foreignArtistId"): a for a in existing_resp.json()}
         artist_already_exists = foreign_artist_id in existing_map
+
         if artist_already_exists:
             lidarr_artist_id = existing_map[foreign_artist_id].get("id")
-            log.info(f"  '{artist_name_found}' already in Lidarr (id={lidarr_artist_id}), going straight to album search")
-            # Fall through to album search below — do NOT return early
-
-        # Steps 3-6: add artist only if not already in Lidarr
-        if not artist_already_exists:
-            # Step 3: get root folder
+            log.info(f"  '{artist_name_found}' already in Lidarr (id={lidarr_artist_id})")
+        else:
             root_resp = await client.get(f"{base_url}/api/v1/rootfolder", headers=headers)
             root_resp.raise_for_status()
             roots = root_resp.json()
             if not roots:
-                return {"ok": False, "message": "No root folders configured in Lidarr"}
-            root_path = roots[0]["path"]
+                return {"ok": False, "album_name": "",
+                        "message": "No root folders configured in Lidarr"}
 
-            # Step 4: get quality profile (prefer "JellyDJ" profile)
             qp_resp = await client.get(f"{base_url}/api/v1/qualityprofile", headers=headers)
             qp_resp.raise_for_status()
             profiles = qp_resp.json()
@@ -106,166 +103,82 @@ async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_
                 (p["id"] for p in profiles if p.get("name", "").lower() == "jellydj"),
                 profiles[0]["id"] if profiles else 1,
             )
-
-            # Step 5: get metadata profile
             mp_resp = await client.get(f"{base_url}/api/v1/metadataprofile", headers=headers)
             mp_resp.raise_for_status()
             meta_profiles = mp_resp.json()
             metadata_profile_id = meta_profiles[0]["id"] if meta_profiles else 1
 
-            # Step 6: add artist — monitored for FUTURE releases only
-            # Strip all album monitoring from lookup payload to prevent
-            # Lidarr from auto-downloading existing albums
-            safe_artist = {**artist}
-            if "albums" in safe_artist:
-                safe_artist["albums"] = [
-                    {**alb, "monitored": False}
-                    for alb in safe_artist["albums"]
-                ]
-            add_payload = {
-                **safe_artist,
-                "qualityProfileId": quality_profile_id,
-                "metadataProfileId": metadata_profile_id,
-                "rootFolderPath": root_path,
-                "monitored": True,
-                "monitor": "future",
-                "addOptions": {
-                    "monitor": "future",
-                    "searchForMissingAlbums": False,
-                },
-            }
             add_resp = await client.post(
-                f"{base_url}/api/v1/artist",
-                headers=headers,
-                json=add_payload,
+                f"{base_url}/api/v1/artist", headers=headers,
+                json=safe_add_payload(artist, quality_profile_id, metadata_profile_id,
+                                      roots[0]["path"]),
             )
             add_resp.raise_for_status()
-            added_artist = add_resp.json()
-            lidarr_artist_id = added_artist.get("id")
-            log.info(f"  Added '{artist_name_found}' to Lidarr (id={lidarr_artist_id})")
+            lidarr_artist_id = add_resp.json().get("id")
+            log.info(f"  Added '{artist_name_found}' to Lidarr (id={lidarr_artist_id}, "
+                     f"nothing monitored, new releases ignored)")
 
-        # Step 7: find and trigger search for the specific album.
-        # Runs for BOTH new and already-existing artists.
-        album_searched = ""
-        album_error = ""
-        if lidarr_artist_id:
-            # Trigger a refresh so Lidarr scans the artist's albums
-            await client.post(
-                f"{base_url}/api/v1/command",
-                headers=headers,
-                json={"name": "RefreshArtist", "artistId": lidarr_artist_id},
-            )
+        if not lidarr_artist_id:
+            return {"ok": False, "album_name": "",
+                    "message": f"Lidarr returned no id for '{artist_name_found}'"}
 
-            # Fetch albums — retry with backoff (new artists need scan time)
-            albums = []
-            max_attempts = 5 if not artist_already_exists else 2
-            for attempt in range(max_attempts):
-                if attempt > 0:
-                    await asyncio.sleep(4)
-                albums_resp = await client.get(
-                    f"{base_url}/api/v1/album",
-                    headers=headers,
-                    params={"artistId": lidarr_artist_id},
-                )
-                if albums_resp.status_code == 200:
-                    albums = albums_resp.json()
-                    if albums:
-                        break
-                log.info(f"  Waiting for Lidarr albums (attempt {attempt+1}/{max_attempts})...")
-
-            if not albums:
-                album_error = f"Lidarr returned no albums for '{artist_name_found}' after retries"
-                log.warning(f"  {album_error}")
-            else:
-                target = (album_name or "").lower().strip()
-
-                def _album_score(alb: dict) -> float:
-                    """Score how well a Lidarr album matches the requested name."""
-                    title = alb.get("title", "").lower().strip()
-                    if not target:
-                        return 0.0
-                    if title == target:
-                        return 1.0
-                    if target in title:
-                        return 0.9 - (len(title) - len(target)) * 0.01
-                    if title in target:
-                        return 0.8
-                    t_words = set(target.split())
-                    a_words = set(title.split())
-                    overlap = len(t_words & a_words)
-                    if overlap:
-                        return 0.5 + (overlap / max(len(t_words), len(a_words))) * 0.3
-                    return 0.0
-
-                if target:
-                    scored = [(alb, _album_score(alb)) for alb in albums]
-                    scored.sort(key=lambda x: x[1], reverse=True)
-                    best_score = scored[0][1]
-                    match = scored[0][0] if best_score > 0.3 else None
-                    if match:
-                        log.info(f"  Album match: '{match.get('title')}' (score={best_score:.2f}) for target='{album_name}'")
-                    else:
-                        log.info(f"  No match for '{album_name}', top: {[(a.get('title'), round(s,2)) for a,s in scored[:3]]}")
-                else:
-                    match = None
-
-                if not match:
-                    non_comp = [a for a in albums if a.get("albumType", "") == "Album"]
-                    match = non_comp[0] if non_comp else albums[0]
-                    log.info(f"  Fallback album: '{match.get('title')}'")
-
-                if match:
-                    album_id = match["id"]
-                    album_searched = match.get("title", album_name or "")
-
-                    # Ensure this album is monitored
-                    match["monitored"] = True
-                    put_resp = await client.put(
-                        f"{base_url}/api/v1/album/{album_id}",
-                        headers=headers,
-                        json=match,
-                    )
-                    log.info(f"  Monitor album PUT: HTTP {put_resp.status_code} — '{album_searched}'")
-
-                    # Trigger album search
-                    cmd_resp = await client.post(
-                        f"{base_url}/api/v1/command",
-                        headers=headers,
-                        json={"name": "AlbumSearch", "albumIds": [album_id]},
-                    )
-                    log.info(f"  AlbumSearch: HTTP {cmd_resp.status_code} — {cmd_resp.text[:200]}")
-
-                    if cmd_resp.status_code not in (200, 201):
-                        # Fallback: search entire artist
-                        log.warning(f"  AlbumSearch failed (HTTP {cmd_resp.status_code}), falling back to ArtistSearch")
-                        fb = await client.post(
-                            f"{base_url}/api/v1/command",
-                            headers=headers,
-                            json={"name": "ArtistSearch", "artistId": lidarr_artist_id},
-                        )
-                        log.info(f"  ArtistSearch fallback: HTTP {fb.status_code}")
+        # Step 3: refresh + find the album (new artists need a moment to scan)
+        await client.post(f"{base_url}/api/v1/command", headers=headers,
+                          json={"name": "RefreshArtist", "artistId": lidarr_artist_id})
+        albums: list = []
+        max_attempts = 5 if not artist_already_exists else 2
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                await sleep(4)
+            albums_resp = await client.get(f"{base_url}/api/v1/album", headers=headers,
+                                           params={"artistId": lidarr_artist_id})
+            if albums_resp.status_code == 200:
+                albums = albums_resp.json() or []
+                if albums:
+                    break
+            log.info(f"  Waiting for Lidarr albums (attempt {attempt+1}/{max_attempts})...")
 
         action = "already in" if artist_already_exists else "added to"
-        msg = f"'{artist_name_found}' {action} Lidarr"
+        prefix = f"'{artist_name_found}' {action} Lidarr"
+        if not albums:
+            return {"ok": False, "album_name": "",
+                    "message": f"{prefix} — Lidarr returned no albums for '{artist_name_found}'"}
 
-        if album_searched:
-            # Album was found and AlbumSearch command was sent — genuine success
-            msg += f" — search triggered for '{album_searched}'"
-            return {"ok": True, "message": msg}
-        elif album_error:
-            # Artist was added/found but Lidarr returned no albums at all.
-            # Return ok=False so the item is NOT marked lidarr_sent and can
-            # be retried on the next auto-download run.
-            msg += f" — could not trigger download: {album_error}"
-            return {"ok": False, "message": msg}
-        elif album_name:
-            # Artist exists in Lidarr but the specific album couldn't be matched.
-            # Same — don't mark sent, let it retry.
-            msg += f" — could not find album '{album_name}' in Lidarr"
-            return {"ok": False, "message": msg}
-        else:
-            # No album name specified — artist-only add succeeded
-            return {"ok": True, "message": msg}
+        match = pick_album(albums, album_name)
+        if match is None:
+            titles = ", ".join(sorted({a.get('title', '') for a in albums})[:6])
+            log.info(f"  No strict match for '{album_name}' among: {titles}")
+            return {"ok": False, "album_name": "",
+                    "message": f"{prefix} — could not find album '{album_name}' "
+                               f"(nothing was requested)"}
+
+        album_id = match["id"]
+        album_title = match.get("title", album_name)
+
+        # Step 4: monitor exactly this album
+        mon = await client.put(f"{base_url}/api/v1/album/monitor", headers=headers,
+                               json={"albumIds": [album_id], "monitored": True})
+        if mon.status_code not in (200, 202):
+            match["monitored"] = True
+            mon = await client.put(f"{base_url}/api/v1/album/{album_id}", headers=headers,
+                                   json=match)
+        if mon.status_code not in (200, 202):
+            return {"ok": False, "album_name": album_title,
+                    "message": f"{prefix} — Lidarr refused to monitor '{album_title}' "
+                               f"(HTTP {mon.status_code})"}
+
+        # Step 5: search for exactly this album.  No ArtistSearch fallback — a
+        # failed search still leaves the album monitored, so Lidarr's RSS sync
+        # picks it up when a release appears.
+        cmd = await client.post(f"{base_url}/api/v1/command", headers=headers,
+                                json={"name": "AlbumSearch", "albumIds": [album_id]})
+        log.info(f"  AlbumSearch '{album_title}': HTTP {cmd.status_code}")
+        if cmd.status_code in (200, 201):
+            return {"ok": True, "album_name": album_title,
+                    "message": f"{prefix} — search triggered for '{album_title}'"}
+        return {"ok": True, "album_name": album_title,
+                "message": f"{prefix} — '{album_title}' monitored; search will retry "
+                           f"(AlbumSearch HTTP {cmd.status_code})"}
 
 
 # ── Queue population ──────────────────────────────────────────────────────────
@@ -295,6 +208,7 @@ async def _populate_queue_for_user(
     from sqlalchemy import text as satext
     from services.recommender import recommend_new_albums
     from services.library_dedup import validate_album_in_lidarr, tracks_in_library_for_album
+    from services.discovery import engine as discovery_engine
 
     # ── Lidarr creds ──────────────────────────────────────────────────────────
     lidarr_base_url = ""
@@ -316,11 +230,9 @@ async def _populate_queue_for_user(
         "WHERE user_id = :uid AND status = 'pending'"
     ), {"uid": user_id})
 
-    # Also clean up already-sent approved items (downloaded, no longer needed).
-    db.execute(satext(
-        "DELETE FROM discovery_queue "
-        "WHERE user_id = :uid AND status = 'approved' AND lidarr_sent = 1"
-    ), {"uid": user_id})
+    # NOTE: sent items are KEPT.  They used to be deleted here, which threw
+    # away the only record of what was requested — the outcome tracker
+    # (services/discovery/signals.py) now learns from them.
 
     db.flush()
     log.info(f"  Wiped pending queue for user {user_id[:8]}, refilling to {limit}")
@@ -356,83 +268,59 @@ async def _populate_queue_for_user(
 
     if lidarr_base_url:
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=30.0) as client:
                 headers = {"X-Api-Key": lidarr_api_key}
-
-                # Get all artists Lidarr is monitoring
-                artists_resp = await client.get(
-                    f"{lidarr_base_url}/api/v1/artist", headers=headers
-                )
+                artists_resp = await client.get(f"{lidarr_base_url}/api/v1/artist", headers=headers)
+                albums_resp = await client.get(f"{lidarr_base_url}/api/v1/album", headers=headers)
+                id_to_name: dict = {}
                 if artists_resp.status_code == 200:
                     for a in artists_resp.json():
-                        lidarr_monitored_artists.add(a.get("artistName", "").lower())
-                        artist_id = a.get("id")
-                        if not artist_id:
+                        nm = (a.get("artistName") or "").lower()
+                        lidarr_monitored_artists.add(nm)
+                        id_to_name[a.get("id")] = nm
+                if albums_resp.status_code == 200:
+                    for alb in albums_resp.json():
+                        # Only albums Lidarr is actually fetching or already has.
+                        # An unmonitored, file-less album of a known artist is
+                        # still a perfectly good suggestion.
+                        has_files = ((alb.get("statistics") or {}).get("trackFileCount") or 0) > 0
+                        if not (alb.get("monitored") or has_files):
                             continue
-                        # Get albums for each monitored artist
-                        alb_resp = await client.get(
-                            f"{lidarr_base_url}/api/v1/album",
-                            headers=headers,
-                            params={"artistId": artist_id},
-                        )
-                        if alb_resp.status_code == 200:
-                            for alb in alb_resp.json():
-                                aname = a.get("artistName", "").lower()
-                                albname = alb.get("title", "").lower()
-                                if aname and albname:
-                                    lidarr_monitored_albums.add(f"{aname}::{albname}")
+                        aname = id_to_name.get(alb.get("artistId")) or \
+                            ((alb.get("artist") or {}).get("artistName") or "").lower()
+                        albname = (alb.get("title") or "").lower()
+                        if aname and albname:
+                            lidarr_monitored_albums.add(f"{aname}::{albname}")
 
             log.info(
-                f"  Lidarr: {len(lidarr_monitored_artists)} monitored artists, "
-                f"{len(lidarr_monitored_albums)} monitored albums"
+                f"  Lidarr: {len(lidarr_monitored_artists)} artists, "
+                f"{len(lidarr_monitored_albums)} wanted/owned albums"
             )
         except Exception as e:
-            log.warning(f"  Could not fetch Lidarr monitored albums: {e}")
+            log.warning(f"  Could not fetch Lidarr albums: {e}")
 
     # ── Step 4: Get recommendations ──────────────────────────────────────────
-    recs = recommend_new_albums(user_id, effective_limit * 4, db,
-                                path_e_global_seen=path_e_global_seen)
-
-    # ── Step 5: Enforce discovery bias — 75% new artists, 25% known ──────────
-    # Split recs by type, then build an oversized ordered pool before the
-    # Lidarr validation loop.
-    #
-    # BUG FIX: the old code built ordered with exactly effective_limit items
-    # (n_new = int(limit*0.75), n_known = limit - n_new). Each Lidarr
-    # validation call that rejects a rec has no fallback — the pool is
-    # exhausted and added stays below effective_limit. With a typical 30-40%
-    # Lidarr rejection rate and limit=5, you'd get 3 instead of 5 per user,
-    # producing ~7 total across 3 users instead of 15.
-    #
-    # Fix: build the pool at 3× effective_limit (same 75/25 ratio) so there
-    # are always enough candidates to absorb Lidarr rejections and still reach
-    # the target. The existing 'if added >= effective_limit: break' guard
-    # stops the loop at the right count.
-    _POOL_MULTIPLIER = 3
-    new_artist_recs  = [r for r in recs if r.rec_type != "missing_album"]
-    known_artist_recs = [r for r in recs if r.rec_type == "missing_album"]
-
-    pool_size = effective_limit * _POOL_MULTIPLIER
-    n_new   = min(len(new_artist_recs),   int(pool_size * 0.75))
-    n_known = min(len(known_artist_recs), pool_size - n_new)
-
-    # Interleave: 3 new for every 1 known
+    # Discovery Engine v3 first (taste-graph lanes + outcome learning).  The
+    # legacy recommender only tops up a cold start (no listening history yet).
+    # Pool is 3× the target so Lidarr validation rejects don't leave us short.
+    pool_size = effective_limit * 3
     ordered: list = []
-    ni, ki = 0, 0
-    while len(ordered) < (n_new + n_known):
-        for _ in range(3):
-            if ni < n_new:
-                ordered.append(new_artist_recs[ni]); ni += 1
-        if ki < n_known:
-            ordered.append(known_artist_recs[ki]); ki += 1
-        if ni >= n_new and ki >= n_known:
-            break
-
-    log.info(
-        f"  Rec mix: {n_new} new-artist / {n_known} known-artist "
-        f"(pool={len(ordered)}, target={effective_limit}, "
-        f"from {len(new_artist_recs)} / {len(known_artist_recs)} available)"
-    )
+    try:
+        ordered = discovery_engine.recommend(db, user_id, pool_size,
+                                             global_seen=path_e_global_seen)
+    except Exception as e:
+        log.warning(f"  Discovery v3 failed for {user_id[:8]}: {e}", exc_info=True)
+    if len(ordered) < effective_limit:
+        legacy = recommend_new_albums(user_id, effective_limit * 4, db,
+                                      path_e_global_seen=path_e_global_seen)
+        have = {(r.artist_name.lower(), (r.album_name or "").lower()) for r in ordered}
+        for r in legacy:
+            if (r.artist_name.lower(), (r.album_name or "").lower()) not in have:
+                r.lane = "legacy"
+                r.evidence = {}
+                ordered.append(r)
+    log.info(f"  Candidates: {len(ordered)} for target {effective_limit} "
+             f"(lanes: {', '.join(sorted({getattr(r, 'lane', 'legacy') for r in ordered}))})")
 
     added = 0
     for rec in ordered:
@@ -517,6 +405,8 @@ async def _populate_queue_for_user(
             source_artist=rec.source_artist,
             source_affinity=str(rec.source_affinity),
             status="pending",
+            lane=getattr(rec, "lane", None) or "legacy",
+            evidence=json.dumps(getattr(rec, "evidence", None) or {}) or None,
         ))
         excluded.add(dedup_key)
         added += 1
@@ -558,7 +448,9 @@ def get_queue(
     elif user_id:
         q = q.filter_by(user_id=user_id)
 
-    q = q.order_by(DiscoveryQueueItem.popularity_score.desc(), DiscoveryQueueItem.added_at.desc())
+    from sqlalchemy import Float as _F, cast as _cast
+    q = q.order_by(_cast(DiscoveryQueueItem.popularity_score, _F).desc(),
+                   DiscoveryQueueItem.added_at.desc())
     items = q.all()
 
     # Attach username for display
@@ -587,9 +479,108 @@ def get_queue(
             "auto_skip": bool(item.auto_skip),
             "added_at": item.added_at,
             "actioned_at": item.actioned_at,
+            "lane": item.lane or "legacy",
+            "evidence": _evidence_json(item.evidence),
+            "outcome": item.outcome,
+            "outcome_score": item.outcome_score,
+            "outcome_plays": item.outcome_plays,
+            "arrived_at": item.arrived_at,
         }
         for item in items
     ]
+
+
+def _evidence_json(raw: Optional[str]) -> dict:
+    try:
+        return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+
+
+@router.get("/engine")
+def discovery_engine_report(
+    user_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """How discovery is thinking and learning: lane hit-rates, recent outcomes,
+    best/worst 'guide' favourites, and how much of the music map is explored."""
+    from services.discovery.engine import report
+    uid = user_id if (current_user.is_admin and user_id) else current_user.user_id
+    return report(db, uid)
+
+
+@router.post("/engine/evaluate")
+async def discovery_evaluate_outcomes(
+    db: Session = Depends(get_db),
+    _: UserContext = Depends(require_admin),
+):
+    """Re-judge outcomes of sent albums now (normally runs with every refresh)."""
+    import asyncio
+    from services.discovery.signals import evaluate_outcomes
+
+    def _run():
+        from database import SessionLocal
+        d = SessionLocal()
+        try:
+            return evaluate_outcomes(d)
+        finally:
+            d.close()
+    return {"ok": True, "outcomes": await asyncio.to_thread(_run)}
+
+
+# ── Lidarr safety ─────────────────────────────────────────────────────────────
+
+@router.get("/lidarr/new-release-monitoring")
+async def lidarr_new_release_monitoring(
+    db: Session = Depends(get_db),
+    _: UserContext = Depends(require_admin),
+):
+    """Lidarr artists that will auto-download every new release they put out."""
+    from services.lidarr import fetch_new_release_risk
+    try:
+        base_url, api_key = _get_lidarr_creds(db)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            artists = await fetch_new_release_risk(client, base_url, api_key)
+    except Exception as e:
+        raise HTTPException(502, f"Lidarr: {e}")
+    return {"count": len(artists), "artists": artists}
+
+
+class StopMonitoringPayload(BaseModel):
+    artist_ids: Optional[list[int]] = None   # None = every artist in the risk list
+
+
+@router.post("/lidarr/stop-new-release-monitoring")
+async def lidarr_stop_new_release_monitoring(
+    payload: StopMonitoringPayload,
+    db: Session = Depends(get_db),
+    _: UserContext = Depends(require_admin),
+):
+    """
+    Set Lidarr 'Monitor New Albums' to None for the given artists (or all that
+    currently grab new releases).  Albums already monitored stay monitored —
+    this only stops future releases from being grabbed automatically.
+    """
+    from services.lidarr import fetch_new_release_risk, stop_new_release_monitoring
+    try:
+        base_url, api_key = _get_lidarr_creds(db)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            risky = await fetch_new_release_risk(client, base_url, api_key)
+            allowed = {a["id"] for a in risky}
+            ids = [i for i in (payload.artist_ids or list(allowed)) if i in allowed]
+            changed = await stop_new_release_monitoring(client, base_url, api_key, ids)
+    except Exception as e:
+        raise HTTPException(502, f"Lidarr: {e}")
+    log_event(db, "lidarr_safety",
+              f"Stopped new-release auto-download for {changed} Lidarr artist(s)")
+    return {"ok": True, "changed": changed}
 
 
 @router.get("/counts")
@@ -622,80 +613,30 @@ def get_counts(
 async def populate_queue(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    _: UserContext = Depends(require_admin),
 ):
     """
     Populate queue for all enabled users.
     Returns immediately and runs work in a background task so the event loop
     stays free. Limit is always read from AutomationSettings.
     """
-    from models import AutomationSettings
+    from routers.automation import _get_job_state
     users = db.query(ManagedUser).filter_by(has_activated=True).all()
     if not users:
         raise HTTPException(400, "No enabled managed users found.")
+    if _get_job_state("discovery").get("running"):
+        return {"ok": True, "already_running": True, "message": "Discovery refresh already running"}
 
-    s = db.query(AutomationSettings).first()
-    effective_limit = s.discovery_items_per_run if s else 10
-    log.info(f"Discovery populate: limit={effective_limit} — starting background run")
-
-    background_tasks.add_task(_populate_all_users, users, effective_limit)
-
+    # Same path as the scheduled refresh: outcome learning + frontier crawl,
+    # then every user, with live progress at /api/automation/trigger/discovery/status.
+    background_tasks.add_task(_refresh_and_reschedule)
     return {"ok": True, "message": "Discovery refresh started"}
 
 
-async def _populate_all_users(users, limit: int = 0):
-    """
-    Background task: populate discovery queue for all users.
-    Each user's populate run is pushed to a thread via asyncio.to_thread so
-    the synchronous SQLAlchemy DB calls and blocking recommender work never
-    run on the async event loop — keeping the app responsive during the run.
-    The limit parameter is ignored — it exists only for backwards compatibility.
-    """
-    import asyncio
-    from database import SessionLocal
-    from models import AutomationSettings
-
-    # Read settings once with a short-lived session
-    db = SessionLocal()
-    try:
-        s = db.query(AutomationSettings).first()
-        effective_limit = s.discovery_items_per_run if s else 10
-    finally:
-        db.close()
-
-    log.info(f"Discovery populate: effective_limit={effective_limit} (from AutomationSettings)")
-
-    # Shared PATH E dedup set — prevents identical hub artist recs across users
-    path_e_global_seen: set[str] = set()
-
-    def _run_user_sync(user_id: str, username: str):
-        """Synchronous wrapper — runs in a thread via asyncio.to_thread."""
-        db = SessionLocal()
-        try:
-            import asyncio as _asyncio
-            loop = _asyncio.new_event_loop()
-            try:
-                added = loop.run_until_complete(
-                    _populate_queue_for_user(
-                        user_id, db, effective_limit,
-                        path_e_global_seen=path_e_global_seen,
-                    )
-                )
-            finally:
-                loop.close()
-            log.info(f"Discovery queue: +{added} items for {username}")
-        except Exception as e:
-            log.warning(f"Discovery populate failed for {username}: {e}")
-        finally:
-            db.close()
-
-    for user in users:
-        # Push each user's run to a thread so the event loop is never blocked
-        await asyncio.to_thread(_run_user_sync, user.jellyfin_user_id, user.username)
-        # Yield between users so other requests can be handled
-        await asyncio.sleep(0)
-
-    # Sync the scheduler's next-fire time with the fresh last_discovery_refresh stamp
-    # so manual populates and scheduled runs share the same 24h cadence.
+async def _refresh_and_reschedule():
+    from routers.automation import _run_discovery_refresh
+    await _run_discovery_refresh()
+    # Keep the scheduler's next fire time in step with the manual run.
     try:
         from database import SessionLocal as _SL
         _db = _SL()
@@ -705,7 +646,7 @@ async def _populate_all_users(users, limit: int = 0):
         finally:
             _db.close()
     except Exception as _e:
-        log.debug("_populate_all_users: reschedule skipped — %s", _e)
+        log.debug("populate: reschedule skipped — %s", _e)
 
 
 @router.post("/{item_id}/action")
@@ -816,7 +757,8 @@ def skip_auto_item(
 
 
 @router.get("/auto-status")
-def auto_download_status(user_id: str, db: Session = Depends(get_db)):
+def auto_download_status(user_id: str, db: Session = Depends(get_db),
+                         current_user: UserContext = Depends(get_current_user)):
     """
     Returns the current auto-download candidate for a user:
     - pinned item (user said 'getting this next'), if any
@@ -825,6 +767,9 @@ def auto_download_status(user_id: str, db: Session = Depends(get_db)):
     """
     from models import AutomationSettings
     from sqlalchemy import text as satext
+
+    if not current_user.is_admin and user_id != current_user.user_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only view your own status")
 
     s = db.query(AutomationSettings).first()
     enabled = bool(s.auto_download_enabled) if s else False
@@ -875,11 +820,14 @@ def auto_download_status(user_id: str, db: Session = Depends(get_db)):
 
 
 @router.delete("/{item_id}")
-def delete_item(item_id: int, db: Session = Depends(get_db)):
-    """Permanently remove an item from the queue."""
+def delete_item(item_id: int, db: Session = Depends(get_db),
+                current_user: UserContext = Depends(get_current_user)):
+    """Permanently remove an item from the queue (your own, or any as admin)."""
     item = db.query(DiscoveryQueueItem).filter_by(id=item_id).first()
     if not item:
         raise HTTPException(404, "Item not found")
+    if not current_user.is_admin and item.user_id != current_user.user_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only remove your own items")
     db.delete(item)
     db.commit()
     return {"ok": True}
@@ -890,6 +838,7 @@ def delete_item(item_id: int, db: Session = Depends(get_db)):
 def purge_duplicate_queue_items(
     user_id: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
+    _: UserContext = Depends(require_admin),
 ):
     """
     Scan all pending queue items and remove any that are already in the library.
@@ -927,7 +876,8 @@ def purge_duplicate_queue_items(
     return {"purged": len(removed), "items": removed}
 
 @router.get("/debug/library/{user_id}")
-def debug_library_dedup(user_id: str, db: Session = Depends(get_db)):
+def debug_library_dedup(user_id: str, db: Session = Depends(get_db),
+                        _: UserContext = Depends(require_admin)):
     """
     Shows exactly what albums are in the library dedup sets for a user.
     Use this to diagnose why recommendations contain albums you already own.
@@ -981,7 +931,8 @@ def debug_library_dedup(user_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/debug/recommend/{user_id}")
-async def debug_recommend(user_id: str, db: Session = Depends(get_db)):
+async def debug_recommend(user_id: str, db: Session = Depends(get_db),
+                          _: UserContext = Depends(require_admin)):
     """
     Runs the recommender with verbose output — shows raw candidates before
     dedup/filtering, so you can see exactly what's being suggested and why
@@ -1021,7 +972,9 @@ async def debug_recommend(user_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/debug/maroon5-dedup/{user_id}")
-async def debug_maroon5_dedup(user_id: str, artist: str = "Maroon 5", album: str = "Overexposed", db: Session = Depends(get_db)):
+async def debug_maroon5_dedup(user_id: str, artist: str = "Maroon 5", album: str = "Overexposed",
+                              db: Session = Depends(get_db),
+                              _: UserContext = Depends(require_admin)):
     """
     Diagnostic endpoint — shows exactly what the recommender sees when
     deciding whether an artist/album is already in the library.

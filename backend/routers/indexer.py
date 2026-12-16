@@ -548,9 +548,16 @@ async def billboard_download(payload: BillboardDownloadRequest, _: UserContext =
     except RuntimeError as e:
         raise HTTPException(400, str(e))
 
-    # Use album_name if provided, otherwise fall back to track title
-    # (Lidarr works on albums not tracks, so we find the artist's top album)
-    album_to_send = payload.album_name or ""
+    # Lidarr works on albums, so resolve which album the chart song is on.
+    # We never send an artist without an album (that used to grab a random one).
+    album_to_send = (payload.album_name or "").strip()
+    if not album_to_send:
+        import asyncio
+        from services.deezer import resolve_track_album
+        album_to_send = await asyncio.to_thread(resolve_track_album, payload.artist, payload.title)
+    if not album_to_send:
+        raise HTTPException(404, f"Couldn't work out which album '{payload.title}' is on — "
+                                 f"nothing was requested")
 
     try:
         result = await _send_to_lidarr(payload.artist, album_to_send, base_url, api_key)
