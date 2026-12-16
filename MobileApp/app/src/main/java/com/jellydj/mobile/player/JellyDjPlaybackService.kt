@@ -31,6 +31,7 @@ import com.jellydj.mobile.R
 import com.jellydj.mobile.core.debug.AaTelemetry
 import com.jellydj.mobile.core.model.Track
 import com.jellydj.mobile.core.network.HomeDto
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -66,7 +67,13 @@ class JellyDjPlaybackService : MediaLibraryService() {
     private lateinit var resumeStore: PlaybackResumeStore
     private var audioEffects: AudioEffectsController? = null
     private var reporter: PlaybackReporter? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // Never let a background failure (network, parsing) kill the service while a car
+    // is attached — log it and carry on.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main +
+        CoroutineExceptionHandler { _, e ->
+            Log.w(TAG, "background task failed", e)
+            AaTelemetry.log("service_coroutine_error", mapOf("error" to (e.message ?: e.javaClass.name)))
+        })
 
     // mediaId → fully-resolved playable item. Media3 strips URIs when a controller (Android
     // Auto) hands a tapped item back, so we re-attach them in onAddMediaItems.
@@ -157,19 +164,8 @@ class JellyDjPlaybackService : MediaLibraryService() {
                 putInt("android.media.browse.CONTENT_STYLE_PLAYABLE_HINT", STYLE_LIST)
                 putBoolean("android.media.browse.SEARCH_SUPPORTED", true)
             }
-            val root = MediaItem.Builder()
-                .setMediaId(ROOT_ID)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle("JellyDJ")
-                        .setIsBrowsable(true)
-                        .setIsPlayable(false)
-                        .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
-                        .setExtras(Bundle(extras))
-                        .build()
-                )
-                .build()
-            return Futures.immediateFuture(LibraryResult.ofItem(root, LibraryParams.Builder().setExtras(extras).build()))
+            return Futures.immediateFuture(
+                LibraryResult.ofItem(rootItem(extras), LibraryParams.Builder().setExtras(extras).build()))
         }
 
         override fun onGetChildren(
@@ -191,13 +187,33 @@ class JellyDjPlaybackService : MediaLibraryService() {
             }
         }
 
+        /**
+         * Android Auto subscribes to every node it shows. Media3's default onSubscribe
+         * looks the node up via onGetItem and *throws* (crashing the service) unless the
+         * item declares isBrowsable/isPlayable — that was the endless-spinner bug.
+         * So: subscriptions are always accepted, and onGetItem always returns a fully
+         * described item or a clean error, never a bare MediaItem.
+         */
+        override fun onSubscribe(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> {
+            AaTelemetry.log("subscribe", mapOf("caller" to browser.packageName, "parent" to parentId))
+            return Futures.immediateFuture(LibraryResult.ofVoid())
+        }
+
         override fun onGetItem(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             mediaId: String
         ): ListenableFuture<LibraryResult<MediaItem>> {
-            val item = playableById[mediaId] ?: MediaItem.Builder().setMediaId(mediaId).build()
-            return Futures.immediateFuture(LibraryResult.ofItem(item, null))
+            val item = runCatching { describeItem(mediaId) }.getOrNull()
+            return Futures.immediateFuture(
+                if (item != null) LibraryResult.ofItem(item, null)
+                else LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+            )
         }
 
         override fun onAddMediaItems(
@@ -208,12 +224,14 @@ class JellyDjPlaybackService : MediaLibraryService() {
             val out = mutableListOf<MediaItem>()
             for (item in mediaItems) {
                 val query = item.requestMetadata.searchQuery
-                when {
+                try { when {
                     !query.isNullOrBlank() || (item.mediaId.isBlank() && item.localConfiguration == null) ->
                         out += playVoice(query.orEmpty())
                     isContainer(item.mediaId) -> out += expand(item.mediaId)
                     item.localConfiguration?.uri != null -> out += item
                     else -> playableById[item.mediaId]?.let { out += it }
+                } } catch (e: Exception) {
+                    AaTelemetry.log("add_items_error", mapOf("id" to item.mediaId, "error" to (e.message ?: e.javaClass.name)))
                 }
             }
             AaTelemetry.log("add_items", mapOf("caller" to controller.packageName,
@@ -262,6 +280,48 @@ class JellyDjPlaybackService : MediaLibraryService() {
     }
 
     // ── Browse tree ─────────────────────────────────────────────────────────
+
+    private fun rootItem(extras: Bundle = Bundle()) = MediaItem.Builder()
+        .setMediaId(ROOT_ID)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle("JellyDJ")
+                .setIsBrowsable(true)
+                .setIsPlayable(false)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                .setExtras(Bundle(extras))
+                .build()
+        )
+        .build()
+
+    /** A fully described item for any id we hand out, or null if unknown. */
+    private fun describeItem(id: String): MediaItem? {
+        if (id == ROOT_ID) return rootItem()
+        rootChildren().firstOrNull { it.mediaId == id }?.let { return it }
+        playableById[id]?.let { return it }
+        if (!isContainer(id)) return null
+        val feed = container.homeRepository.cached()
+        return when {
+            id.startsWith(MIX_PREFIX) -> {
+                val m = feed?.mixes?.firstOrNull { "$MIX_PREFIX${it.key}" == id }
+                playableContainer(id, m?.title ?: "Mix", m?.subtitle, m?.cover_urls?.firstOrNull(),
+                    MediaMetadata.MEDIA_TYPE_PLAYLIST)
+            }
+            id.startsWith(ALBUM_PREFIX) -> {
+                val a = feed?.let { it.recently_added + it.jump_back_in }?.firstOrNull { "$ALBUM_PREFIX${it.id}" == id }
+                playableContainer(id, a?.name ?: "Album", a?.artist, a?.image_url, MediaMetadata.MEDIA_TYPE_ALBUM)
+            }
+            id.startsWith(ARTIST_PREFIX) -> {
+                val name = id.removePrefix(ARTIST_PREFIX)
+                val a = feed?.top_artists?.firstOrNull { it.name == name }
+                playableContainer(id, name, "Artist radio", a?.image_url, MediaMetadata.MEDIA_TYPE_ARTIST)
+            }
+            else -> {
+                val p = feed?.playlists?.firstOrNull { "$PLAYLIST_PREFIX${it.id}" == id }
+                playableContainer(id, p?.name ?: "Playlist", null, p?.image_url, MediaMetadata.MEDIA_TYPE_PLAYLIST)
+            }
+        }
+    }
 
     private fun rootChildren(): List<MediaItem> = listOf(
         folder(FOR_YOU_ID, "For You", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS, STYLE_GRID),
