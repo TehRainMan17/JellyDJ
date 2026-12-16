@@ -88,7 +88,7 @@ fun HomeScreen(
     onSessionInvalid: () -> Unit,
     onMenuOpen: () -> Unit,
     onPlaylistClick: (id: String, name: String, coverImageUrl: String?) -> Unit,
-    @Suppress("UNUSED_PARAMETER") onAlbumClick: (artistName: String, albumName: String) -> Unit = { _, _ -> }
+    onAlbumClick: (artistName: String, albumName: String) -> Unit = { _, _ -> }
 ) {
     val repo = container.homeRepository
     val feed by repo.feed.collectAsState()
@@ -96,6 +96,7 @@ fun HomeScreen(
     var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busyKey by remember { mutableStateOf<String?>(null) }
+    var serverTooOld by remember { mutableStateOf(false) }
     val username = container.sessionStore.read()?.username.orEmpty()
 
     suspend fun refresh(force: Boolean) {
@@ -103,9 +104,19 @@ fun HomeScreen(
             repo.home(if (force) 0 else HomeRepository.DEFAULT_MAX_AGE_MS)
             error = null
         } catch (e: Exception) {
-            if ((e as? HttpException)?.code() == 401) onSessionInvalid()
-            else error = "Can't reach your JellyDJ server"
+            when ((e as? HttpException)?.code()) {
+                401 -> onSessionInvalid()
+                // Server predates JellyDJ 1.5 (no /api/mobile/home): use the classic home.
+                404 -> serverTooOld = true
+                null -> error = "Can't reach your JellyDJ server"
+                else -> error = "JellyDJ server error (${(e as HttpException).code()})"
+            }
         }
+    }
+
+    if (serverTooOld) {
+        LegacyHomeScreen(container, playerViewModel, onSessionInvalid, onMenuOpen, onPlaylistClick, onAlbumClick)
+        return
     }
 
     // Load on open, then keep fresh while visible.

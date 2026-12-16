@@ -83,9 +83,9 @@ import retrofit2.HttpException
 import java.util.Calendar
 
 @OptIn(ExperimentalMaterial3Api::class)
+/** Pre-1.5 home, used when the server doesn't have /api/mobile/home yet. */
 @Composable
-@Suppress("unused")
-private fun LegacyHomeScreen(
+internal fun LegacyHomeScreen(
     container: AppContainer,
     playerViewModel: PlayerViewModel,
     onSessionInvalid: () -> Unit,
