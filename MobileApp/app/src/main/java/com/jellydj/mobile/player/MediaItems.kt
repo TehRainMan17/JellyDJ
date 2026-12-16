@@ -36,6 +36,7 @@ fun Track.toPlayableMediaItem(context: String? = null): MediaItem {
                 .setIsBrowsable(false)
                 .setIsPlayable(true)
                 .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                .setDurationMs(durationMs.takeIf { it > 0 })
                 .setArtworkUri(imageUrl?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
                 .setExtras(extras)
                 .build()

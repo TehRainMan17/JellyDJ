@@ -94,13 +94,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             currentArtworkUri = meta.artworkUri?.toString(),
             isPlaying = mc.isPlaying,
             positionMs = mc.currentPosition.coerceAtLeast(0L),
-            durationMs = if (mc.duration == C.TIME_UNSET) 0L else mc.duration.coerceAtLeast(0L),
+            durationMs = durationOf(mc),
             hasMedia = mc.mediaItemCount > 0,
             shuffleEnabled = mc.shuffleModeEnabled,
             repeatMode = mc.repeatMode,
             queueSize = mc.mediaItemCount,
             currentQueueIndex = mc.currentMediaItemIndex
         )
+    }
+
+    /**
+     * Player duration once the stream reports it; until then (or for transcoded
+     * streams that never do) the track length from the library metadata.
+     */
+    private fun durationOf(mc: MediaController): Long {
+        val d = mc.duration
+        if (d != C.TIME_UNSET && d > 0) return d
+        return mc.mediaMetadata.durationMs ?: 0L
     }
 
     private fun startPositionPolling() {
@@ -110,7 +120,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 delay(500)
                 val mc = controller ?: break
                 if (!mc.isPlaying) break
-                _uiState.update { it.copy(positionMs = mc.currentPosition.coerceAtLeast(0L)) }
+                _uiState.update {
+                    it.copy(positionMs = mc.currentPosition.coerceAtLeast(0L), durationMs = durationOf(mc))
+                }
             }
         }
     }

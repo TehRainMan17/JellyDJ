@@ -242,6 +242,50 @@ def _build_library_track(r, jellydj_base: Optional[str]) -> MobileLibraryTrack:
     )
 
 
+# Containers ExoPlayer plays natively. These are served as the original file
+# (static stream): it has a Content-Length and honours Range requests, so the
+# app knows the duration and can seek. Anything else is transcoded to MP3,
+# which streams without a length (no seeking), so it is the last resort.
+DIRECT_PLAY_CONTAINERS = frozenset({
+    "mp3", "flac", "aac", "m4a", "m4b", "mp4", "ogg", "oga", "opus", "webm", "webma", "wav", "mka",
+})
+
+_container_cache: dict[str, str] = {}
+
+
+async def _item_container(base_url: str, token: str, user_id: str, item_id: str) -> str:
+    """Audio container of a Jellyfin item ("flac", "mp3", …), cached; "" if unknown."""
+    if item_id in _container_cache:
+        return _container_cache[item_id]
+    container = ""
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as c:
+            r = await c.get(f"{base_url}/Users/{user_id}/Items/{item_id}",
+                            headers={"X-Emby-Token": token})
+            if r.status_code == 200:
+                container = (r.json().get("Container") or "").lower()
+    except Exception:
+        container = ""
+    if container:
+        if len(_container_cache) > 20000:
+            _container_cache.clear()
+        _container_cache[item_id] = container
+    return container
+
+
+def _upstream_stream_url(base_url: str, item_id: str, user_id: str, container: str) -> str:
+    """Original file when the phone can play it (seekable); MP3 transcode otherwise."""
+    parts = {p.strip() for p in container.split(",") if p.strip()}
+    if parts and parts & DIRECT_PLAY_CONTAINERS:
+        return f"{base_url}/Audio/{item_id}/stream?static=true"
+    return (
+        f"{base_url}/Audio/{item_id}/universal"
+        f"?UserId={user_id}&DeviceId=JellyDJMobileAndroid"
+        "&Container=opus,webm,mp3,aac,m4a,m4b,flac,wav,ogg,webma"
+        "&TranscodingContainer=mp3&TranscodingProtocol=http&AudioCodec=mp3&MaxStreamingBitrate=320000"
+    )
+
+
 @router.get("/stream/{item_id}")
 async def stream_track(
     item_id: str,
@@ -256,14 +300,11 @@ async def stream_track(
     if range_val := request.headers.get("range"):
         upstream_headers["Range"] = range_val
 
-    jellyfin_url = (
-        f"{base_url}/Audio/{item_id}/universal"
-        f"?UserId={user.user_id}&DeviceId=JellyDJMobileAndroid"
-        "&Container=opus,webm,mp3,aac,m4a,m4b,flac,wav,ogg,webma"
-        "&TranscodingContainer=mp3&TranscodingProtocol=http&AudioCodec=mp3&MaxStreamingBitrate=320000"
-    )
+    container = await _item_container(base_url, jellyfin_token, user.user_id, item_id)
+    jellyfin_url = _upstream_stream_url(base_url, item_id, user.user_id, container)
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=10.0))
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=10.0),
+                               follow_redirects=True)
     req = client.build_request("GET", jellyfin_url, headers=upstream_headers)
     resp = await client.send(req, stream=True)
 
@@ -271,7 +312,8 @@ async def stream_track(
     for h in ("content-type", "content-length", "content-range"):
         if v := resp.headers.get(h):
             forward[h] = v
-    forward.setdefault("accept-ranges", "bytes")
+    if resp.headers.get("accept-ranges") or resp.status_code == 206:
+        forward["accept-ranges"] = "bytes"
 
     async def _cleanup() -> None:
         await resp.aclose()

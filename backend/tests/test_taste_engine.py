@@ -774,3 +774,42 @@ def test_voice_resolves_mix_names(seeded):
         assert ids == json.loads(daily.item_ids)
     yours = seeded.query(SmartMix).filter_by(user_id=USER, mix_key="your_mix").first()
     assert resolve_voice(seeded, USER, "play music")[1] == json.loads(yours.item_ids)
+
+
+# ── Mobile streaming: seekable direct files ──────────────────────────────────
+
+def test_stream_url_prefers_static_direct_file():
+    from routers.mobile import _upstream_stream_url
+    for c in ("flac", "mp3", "m4a", "mov,mp4,m4a,3gp,3g2,mj2", "ogg", "opus"):
+        url = _upstream_stream_url("http://jf", "abc", "u1", c)
+        assert url == "http://jf/Audio/abc/stream?static=true", c
+
+
+def test_stream_url_transcodes_unknown_or_unsupported():
+    from routers.mobile import _upstream_stream_url
+    for c in ("", "wma", "ape", "dsf"):
+        url = _upstream_stream_url("http://jf", "abc", "u1", c)
+        assert "/universal" in url and "TranscodingContainer=mp3" in url, c
+
+
+def test_item_container_is_cached(monkeypatch):
+    import asyncio
+    import routers.mobile as rm
+    calls = []
+
+    class FakeResp:
+        status_code = 200
+        def json(self): return {"Container": "FLAC"}
+
+    class FakeClient:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url, headers=None):
+            calls.append(url); return FakeResp()
+
+    rm._container_cache.clear()
+    monkeypatch.setattr(rm.httpx, "AsyncClient", FakeClient)
+    assert asyncio.run(rm._item_container("http://jf", "t", "u", "i1")) == "flac"
+    assert asyncio.run(rm._item_container("http://jf", "t", "u", "i1")) == "flac"
+    assert len(calls) == 1

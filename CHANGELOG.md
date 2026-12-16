@@ -28,6 +28,7 @@ _Nothing pending._
 - `~~` **"Hey Google / Gemini, play … on JellyDJ"** — the app now registers as a voice music provider. It understands artists, albums, songs, "daily mix 2", "discover weekly", or just "play music".
 
 ### Fixed
+- `~~` **Mobile progress bar and seeking**: tracks in formats the phone can play (MP3, FLAC, AAC/M4A, Ogg/Opus, WAV…) now stream as the original file instead of a live transcode, so duration is known and scrubbing works. The app also shows the library track length until the stream reports one.
 - The app falls back to the classic home screen when connected to a server older than 1.5.
 
 ---
