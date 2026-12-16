@@ -63,3 +63,6 @@ Desktop.ini
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Local npm lockfile (Docker build installs from package.json only)
+frontend/package-lock.json
