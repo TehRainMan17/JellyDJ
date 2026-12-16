@@ -19,6 +19,19 @@ _Nothing pending._
 
 ---
 
+## [1.5.1] — 2026-12-15
+
+### Changed
+- `~~` **Fewer Jellyfin playlists**: only *Your Mix* and *Discover Weekly* are mirrored to Jellyfin for third-party clients. Daily Mixes, On Repeat, Rediscover and New Arrivals stay in the JellyDJ app and Android Auto. Previously pushed extras are removed automatically.
+
+### Added
+- `~~` **"Hey Google / Gemini, play … on JellyDJ"** — the app now registers as a voice music provider. It understands artists, albums, songs, "daily mix 2", "discover weekly", or just "play music".
+
+### Fixed
+- The app falls back to the classic home screen when connected to a server older than 1.5.
+
+---
+
 ## [1.5.0] — 2026-12-15
 
 ### Added

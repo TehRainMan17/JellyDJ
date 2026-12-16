@@ -292,7 +292,7 @@ Each moon represents one of the artist's top tracks. A red arc around the moon i
 
 ## ✨ Smart Mixes &amp; the Taste Engine
 
-Smart Mixes live under **Smart Mixes** in the sidebar, in Jellyfin as playlists (e.g. *Daily Mix 1 - Ray*), and on the **For You** screen of the Android app and Android Auto.
+Smart Mixes live under **Smart Mixes** in the sidebar and on the **For You** screen of the Android app and Android Auto. *Your Mix* and *Discover Weekly* are also mirrored to Jellyfin as playlists (e.g. *Your Mix - Ray*) so other Jellyfin apps get them too.
 
 | Mix | Refreshes | What it is |
 |---|---|---|
@@ -306,6 +306,8 @@ Smart Mixes live under **Smart Mixes** in the sidebar, in Jellyfin as playlists 
 **How it picks tracks.** Every track has a "how much do you like this" estimate built from what you *finish*, *skip early*, *skip late*, favourite or dislike. Tracks you've never heard borrow an estimate from their album, artist, similar artists and genres. Picks are sampled from those estimates (so uncertain tracks get a fair chance instead of being ignored), then a separate **fatigue** factor keeps tracks you played heavily this week out of rotation for a while. Plays started by JellyDJ itself count for a bit less than plays you chose, so mixes don't reinforce themselves into a 50-song loop.
 
 **Variety check.** The Smart Mixes page shows how many different tracks were served recently, how many got played, the skip rate, and how many new-to-you tracks you finished, so you can see whether things are improving.
+
+**Voice.** "Hey Google, play Fleetwood Mac on JellyDJ" (or "play daily mix 2 on JellyDJ", "play music on JellyDJ").
 
 **Settings.** Pushing mixes to Jellyfin can be turned off with `smart_mix_push_enabled` in automation settings. *Rebuild now* on the Smart Mixes page forces a refresh.
 

@@ -2,6 +2,11 @@
 Push Smart Mixes into Jellyfin as regular playlists so every client
 (Symfonium, Finamp, Jellyfin web) sees them too — not only the JellyDJ app.
 
+Only a small set is pushed (PUSH_KEYS): this exists so third-party clients get a
+couple of great playlists, not a wall of "Daily Mix N" entries. Every mix is
+still available in the JellyDJ app and Android Auto. A previously pushed mix that
+is no longer in PUSH_KEYS has its Jellyfin playlist removed.
+
 Jellyfin names are stable ("Daily Mix 1 - Ray") even when the in-app title
 changes ("Motown Mix"), so playlists are updated in place instead of piling up.
 """
@@ -15,6 +20,14 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 log = logging.getLogger(__name__)
+
+# Mixes mirrored into Jellyfin for other clients (Symfonium, Finamp, web).
+PUSH_KEYS = frozenset({"your_mix", "discover_weekly"})
+
+
+def should_push(mix_key: str) -> bool:
+    return mix_key in PUSH_KEYS
+
 
 STABLE_LABELS = {
     "your_mix": "Your Mix",
@@ -44,6 +57,17 @@ async def _get_admin_id(base_url: str, api_key: str) -> str | None:
         return (admin or (users[0] if users else {}) or {}).get("Id")
 
 
+async def _delete_playlist(base_url: str, api_key: str, playlist_id: str) -> bool:
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.delete(f"{base_url}/Items/{playlist_id}", headers={"X-Emby-Token": api_key})
+            return r.status_code in (200, 204, 404)
+    except Exception as exc:
+        log.warning("Could not remove Jellyfin playlist %s: %s", playlist_id, exc)
+        return False
+
+
 async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) -> int:
     """Write this user's mixes to Jellyfin. Returns playlists written."""
     from models import ManagedUser, SmartMix
@@ -63,6 +87,13 @@ async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) ->
 
     written = 0
     for mix in db.query(SmartMix).filter_by(user_id=user_id).all():
+        if not should_push(mix.mix_key):
+            if mix.jellyfin_playlist_id:
+                await _delete_playlist(base_url, api_key, mix.jellyfin_playlist_id)
+                mix.jellyfin_playlist_id = None
+                mix.pushed_at = None
+                db.commit()
+            continue
         if only_stale and mix.pushed_at and mix.generated_at and mix.pushed_at >= mix.generated_at:
             continue
         ids = json.loads(mix.item_ids or "[]")

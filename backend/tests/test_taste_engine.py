@@ -712,3 +712,65 @@ def test_deezer_enrich_writes_edges_cache_and_popularity(seeded):
     m = build_model(seeded, USER)
     assert m.tracks["jou3"].popularity == 100.0
     assert m.tracks["jou7"].popularity == 15.0
+
+
+# ── Jellyfin push policy ─────────────────────────────────────────────────────
+
+def test_only_core_mixes_are_pushed():
+    from services.taste.push import should_push
+    assert should_push("your_mix") and should_push("discover_weekly")
+    for k in ("daily_1", "daily_4", "on_repeat", "rediscover", "new_arrivals", "library_hits"):
+        assert not should_push(k)
+
+
+def test_push_skips_and_removes_unpushed_mixes(seeded, monkeypatch):
+    import asyncio
+    from models import SmartMix
+    from services.taste import push
+    from services.taste.mixes import refresh_user
+    import services.playlist_writer as pw
+
+    refresh_user(seeded, USER, force=True, rng=random.Random(1))
+    # pretend an old version pushed a daily mix
+    daily = seeded.query(SmartMix).filter(SmartMix.user_id == USER,
+                                          SmartMix.mix_key.like("daily_%")).first()
+    assert daily is not None
+    daily.jellyfin_playlist_id = "old-daily"
+    seeded.commit()
+
+    created, deleted = [], []
+
+    async def fake_admin(*a): return "admin"
+    async def fake_find(*a, **k): return None
+    async def fake_create(base, key, name, admin, ids): created.append(name); return "pl-" + name
+    async def fake_delete(base, key, pid): deleted.append(pid); return True
+    async def fake_sleep(*a): return None
+
+    monkeypatch.setattr(pw, "_jellyfin_creds", lambda db: ("http://jf", "k"))
+    monkeypatch.setattr(pw, "_find_playlist", fake_find)
+    monkeypatch.setattr(pw, "_create_playlist", fake_create)
+    monkeypatch.setattr(push, "_get_admin_id", fake_admin)
+    monkeypatch.setattr(push, "_delete_playlist", fake_delete)
+    monkeypatch.setattr(push.asyncio, "sleep", fake_sleep)
+
+    asyncio.run(push.push_user_mixes(seeded, USER, only_stale=False))
+    assert deleted == ["old-daily"]
+    seeded.refresh(daily)
+    assert daily.jellyfin_playlist_id is None
+    assert created and all(n.startswith(("Your Mix", "Discover Weekly")) for n in created)
+
+
+def test_voice_resolves_mix_names(seeded):
+    import json
+    from routers.mobile_home import resolve_voice
+    from services.taste.mixes import refresh_user
+    from models import SmartMix
+    refresh_user(seeded, USER, force=True, rng=random.Random(2))
+    daily = seeded.query(SmartMix).filter(SmartMix.user_id == USER,
+                                          SmartMix.mix_key == "daily_1").first()
+    if daily is not None and json.loads(daily.item_ids or "[]"):
+        title, ids = resolve_voice(seeded, USER, "daily mix 1")
+        assert title == daily.title
+        assert ids == json.loads(daily.item_ids)
+    yours = seeded.query(SmartMix).filter_by(user_id=USER, mix_key="your_mix").first()
+    assert resolve_voice(seeded, USER, "play music")[1] == json.loads(yours.item_ids)

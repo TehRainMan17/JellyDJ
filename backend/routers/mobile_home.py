@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import logging
 import uuid
 from datetime import datetime, timedelta
@@ -410,6 +411,19 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
 
     if not q or q in ("music", "something", "anything", "jellydj", "my mix", "your mix"):
         return _mix("your_mix")
+
+    # "daily mix 2" → daily_2 (in-app titles may be genre names like "Soul Mix")
+    m_daily = re.match(r"^daily mix (\d)$", q)
+    if m_daily:
+        title, ids = _mix(f"daily_{m_daily.group(1)}")
+        if ids:
+            return title, ids
+    for key, words in (("discover_weekly", "discover weekly"), ("on_repeat", "on repeat"),
+                       ("rediscover", "rediscover"), ("new_arrivals", "new arrivals")):
+        if q == words:
+            title, ids = _mix(key)
+            if ids:
+                return title, ids
 
     # Artist (exact, then prefix/contains)
     keys = {a.key: a for a in model.artists.values() if not a.key.startswith("~")}
