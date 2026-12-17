@@ -220,6 +220,8 @@ async def _send_to_lidarr(artist_name: str, album_name: str, base_url: str, api_
                            f"(AlbumSearch HTTP {cmd.status_code})"}
 
 
+LIDARR_LOOKUP_CONCURRENCY = 4   # parallel Lidarr metadata lookups during a refresh
+
 # An album counts as "already owned" when this share of its tracks is in the
 # library under any title (was 90%, which let reissues/deluxe editions through).
 OWNED_TRACK_SHARE = 0.6
@@ -284,21 +286,15 @@ async def _populate_queue_for_user(
     except Exception:
         pass
 
-    # ── Step 1: Wipe non-pinned pending items via raw SQL ─────────────────────
-    # ORM .delete() translates to DELETE ... WHERE id IN (...all ids...) which
-    # hits SQLite's 999-variable limit and silently deletes only ~300 rows.
-    # Raw SQL WHERE clause avoids this entirely.
-    db.execute(satext(
-        "DELETE FROM discovery_queue "
-        "WHERE user_id = :uid AND status = 'pending'"
-    ), {"uid": user_id})
-
-    # NOTE: sent items are KEPT.  They used to be deleted here, which threw
-    # away the only record of what was requested — the outcome tracker
-    # (services/discovery/signals.py) now learns from them.
-
-    db.flush()
-    log.info(f"  Wiped pending queue for user {user_id[:8]}, refilling to {limit}")
+    # ── Step 1: Old pending items are replaced at the END ────────────────────
+    # The wipe used to happen here, which opened a SQLite write transaction
+    # that stayed open through every Lidarr/Deezer network call below —
+    # minutes during which login and token refresh (both writes) waited on
+    # the lock and failed, logging everyone out.  Now nothing is written
+    # until the new picks are ready; then delete + insert commit together.
+    # (Sent items are KEPT — the outcome tracker learns from them.)
+    new_items: list = []
+    log.info(f"  Refilling pending queue for user {user_id[:8]} to {limit}")
 
     # ── Step 2: Build exclusion set from KEPT items only ─────────────────────
     # Only include rejected/snoozed/approved items (user decisions) and
@@ -388,10 +384,37 @@ async def _populate_queue_for_user(
     log.info(f"  Candidates: {len(ordered)} for target {effective_limit} "
              f"(lanes: {', '.join(sorted({getattr(r, 'lane', 'legacy') for r in ordered}))})")
 
+    # ── Lidarr checks, in parallel, before the (sequential) decisions ────────
+    # Each is 1–2 lookups through Lidarr's online metadata server; one at a
+    # time they made a refresh take many minutes.  Cheap local checks first,
+    # then validate the likely picks a few at a time.
+    import time as _time
+    t0 = _time.monotonic()
+
+    def _cheap_skip(r) -> bool:
+        return (_k(r.artist_name, r.album_name or "") in excluded
+                or bool(library_index.match_album(r.artist_name, r.album_name or ""))
+                or lidarr_monitored_albums.owns_album(r.artist_name, r.album_name or ""))
+
+    prefetched: dict[int, dict] = {}
+    if lidarr_base_url:
+        likely = [r for r in ordered if r.artist_name and r.album_name and not _cheap_skip(r)]
+        likely = likely[:max(effective_limit * 2, effective_limit + 10)]
+        sem = asyncio.Semaphore(LIDARR_LOOKUP_CONCURRENCY)
+
+        async def _one(r):
+            async with sem:
+                prefetched[id(r)] = await validate_album_in_lidarr(
+                    r.artist_name, r.album_name, lidarr_base_url, lidarr_api_key)
+
+        await asyncio.gather(*(_one(r) for r in likely), return_exceptions=True)
+        log.info(f"  Lidarr checks: {len(prefetched)} candidates in {_time.monotonic() - t0:.1f}s")
+
     added = 0
     for rec in ordered:
         if added >= effective_limit:
             break
+        validation = None
 
         dedup_key = _k(rec.artist_name, rec.album_name or "")
 
@@ -411,16 +434,6 @@ async def _populate_queue_for_user(
             excluded.add(dedup_key)
             continue
 
-        # A single or a compilation, not an album?  (Last.fm's "top albums"
-        # mixes them in; Lidarr's default metadata profile hides both, so they
-        # could never be requested anyway.)
-        if rec.album_name and getattr(rec, "lane", "") != "fresh":
-            kind = await asyncio.to_thread(_release_kind, rec.artist_name, rec.album_name)
-            if kind:
-                log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — Deezer lists it as a {kind}")
-                excluded.add(dedup_key)
-                continue
-
         # Also exclude by artist-level check from Lidarr if it's a missing_album rec:
         # if Lidarr already has this artist, we only skip missing_album recs that
         # Lidarr already monitors at album level (checked above). New-artist recs
@@ -432,7 +445,7 @@ async def _populate_queue_for_user(
         # ── Lidarr pre-validation ────────────────────────────────────────────
         if lidarr_base_url and rec.artist_name:
             try:
-                validation = await validate_album_in_lidarr(
+                validation = prefetched.get(id(rec)) or await validate_album_in_lidarr(
                     rec.artist_name, album_name_to_use,
                     lidarr_base_url, lidarr_api_key,
                 )
@@ -441,7 +454,7 @@ async def _populate_queue_for_user(
                     if validation["is_compilation"]:
                         log.info(
                             f"  Skipping '{rec.artist_name}' / '{validation['lidarr_album_name']}'"
-                            f" — Lidarr confirms compilation"
+                            f" — Lidarr lists it as {validation['album_type'] or 'not an album'}"
                         )
                         excluded.add(dedup_key)
                         continue
@@ -482,11 +495,28 @@ async def _populate_queue_for_user(
             except Exception as e:
                 log.warning(f"  Lidarr validation error for '{rec.artist_name}': {e} — queuing anyway")
 
-        db.add(DiscoveryQueueItem(
+        # A single or a compilation?  Lidarr's answer (MusicBrainz release
+        # types) wins; Deezer is the fallback when Lidarr doesn't know the
+        # album or isn't configured.  (Last.fm's "top albums" mixes singles
+        # and compilations in; Lidarr's default metadata profile hides both.)
+        if not (validation and validation.get("found")) and rec.album_name \
+                and getattr(rec, "lane", "") != "fresh":
+            kind = await asyncio.to_thread(_release_kind, rec.artist_name, rec.album_name)
+            if kind:
+                log.info(f"  Skipping '{rec.artist_name}' / '{rec.album_name}' — Deezer lists it as a {kind}")
+                excluded.add(dedup_key)
+                continue
+
+        evidence = dict(getattr(rec, "evidence", None) or {})
+        if validation and validation.get("found"):
+            evidence["release_type"] = validation.get("album_type") or "Album"
+        release_year = rec.release_year or (validation or {}).get("release_year")
+
+        new_items.append(DiscoveryQueueItem(
             user_id=user_id,
             artist_name=rec.artist_name,
             album_name=album_name_to_use,
-            release_year=rec.release_year,
+            release_year=release_year,
             popularity_score=str(rec.popularity_score),
             image_url=image_url,
             why=rec.why,
@@ -494,12 +524,21 @@ async def _populate_queue_for_user(
             source_affinity=str(rec.source_affinity),
             status="pending",
             lane=getattr(rec, "lane", None) or "legacy",
-            evidence=json.dumps(getattr(rec, "evidence", None) or {}) or None,
+            evidence=json.dumps(evidence) or None,
         ))
         excluded.add(dedup_key)
         added += 1
 
+    # One short write transaction.  Raw SQL: ORM .delete() builds
+    # "WHERE id IN (...)" which hits SQLite's variable limit.
+    db.rollback()          # end the read snapshot; nothing pending to lose
+    db.execute(satext(
+        "DELETE FROM discovery_queue "
+        "WHERE user_id = :uid AND status = 'pending'"
+    ), {"uid": user_id})
+    db.add_all(new_items)
     db.commit()
+    log.info(f"  Queue refill for {user_id[:8]}: +{added} in {_time.monotonic() - t0:.1f}s")
 
     if added:
         log_event(db, "discovery_refreshed",

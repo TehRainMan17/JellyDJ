@@ -510,8 +510,10 @@ def prepare_run(user_ids: list[str]) -> dict:
     """
     from database import SessionLocal
     from services.discovery.frontier import explore
+    import time as _t
     db = SessionLocal()
     out: dict = {}
+    t0 = _t.monotonic()
     try:
         try:
             out["outcomes"] = sig.evaluate_outcomes(db)
@@ -523,6 +525,7 @@ def prepare_run(user_ids: list[str]) -> dict:
         except Exception as exc:
             db.rollback()
             log.warning("Discovery: frontier crawl failed: %s", exc, exc_info=True)
+        log.info("Discovery prepare (outcomes + frontier crawl): %.1fs", _t.monotonic() - t0)
         return out
     finally:
         db.close()

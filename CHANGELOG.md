@@ -19,6 +19,17 @@ _Nothing pending._
 
 ---
 
+## [1.6.3] — 2026-12-16
+
+### Fixed
+- `!!!` **Being logged out (and login hanging) while discovery runs.** The queue refill deleted the old pending suggestions first. That opened a database write transaction which stayed open through every Lidarr and Deezer call in the run, often for minutes. SQLite allows one writer at a time, and login and token refresh both write, so they waited 30 s, failed, and the app logged you out. v1.6.2's Deezer release-type check made runs longer and so made this worse. The refill now writes nothing until its picks are ready, then swaps old for new in a single short transaction. A regression test fails if network calls run while a write is pending.
+- `!!!` **Discovery refresh is much faster.** Before queuing each candidate, the refill made two lookups through Lidarr's online metadata server, one after another. One of them downloads the artist's entire catalogue with every track. That's up to 3 candidates per queue slot for every user, repeated on every run. The lookups now run 4 at a time before the decisions are made, and the answers are kept for 3 days and shared across users and runs. The Deezer release-type check only runs when Lidarr doesn't know the album. The log now records how long the crawl and each user's refill take.
+- `!!!` **Compilations Lidarr knows about are rejected.** The check looked for "Compilation" in Lidarr's *primary* release type, but Lidarr records it as a *secondary* type (the primary stays "Album"). Greatest-hits sets like "Simply the Best" got through. The check now reads secondary types (Compilation, Live, Soundtrack, Remix, …) and also rejects singles. When a single and its album share a name, the album wins.
+- `~~` Each suggestion card shows the release type and year ("Thriller · Album · 1982"). An album named after its hit single no longer looks like a song request.
+- `~~` Fixed an auth test that failed about 1 run in 16. It tampered with the last character of the token signature, which carries 2 ignored padding bits. Login itself was never affected.
+
+---
+
 ## [1.6.2] — 2026-12-16
 
 ### Fixed

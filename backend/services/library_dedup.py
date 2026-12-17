@@ -264,11 +264,66 @@ def tracks_in_library_for_album(
 
 # ── Lidarr pre-validation ─────────────────────────────────────────────────────
 
+# Lidarr lookups go through Lidarr's online metadata server and an artist's
+# album lookup carries every track of every release: seconds per call.  The
+# answers barely change, so they're remembered per process for a few days and
+# shared by every user and run.
+_LOOKUP_TTL = 3 * 86400
+_artist_cache: dict[str, tuple[float, Optional[dict]]] = {}
+_albums_cache: dict[str, tuple[float, list[dict]]] = {}
+
+# Primary types Lidarr uses that aren't albums, and secondary types that make
+# a release something other than a studio album.  "Compilation" is a
+# SECONDARY type in Lidarr (primary stays "Album"); checking only albumType
+# let greatest-hits sets through.
+NON_ALBUM_PRIMARY = {"single", "broadcast", "other"}
+NON_ALBUM_SECONDARY = {"compilation", "soundtrack", "live", "remix", "dj-mix", "mixtape/street",
+                       "spokenword", "interview", "audiobook", "audio drama", "demo", "field recording"}
+_COMPILATION_TITLE = re.compile(
+    r"\b(greatest hits?|best of|essential|collection|anthology"
+    r"|platinum|gold|singles|hits|complete|definitive)\b",
+    re.IGNORECASE,
+)
+
+
+def release_kind(album: dict) -> tuple[str, bool]:
+    """(display type, is-not-a-studio-album) for a Lidarr album resource."""
+    primary = (album.get("albumType") or "").strip()
+    secondary = [(t.get("name") if isinstance(t, dict) else str(t) or "").strip()
+                 for t in (album.get("secondaryTypes") or [])]
+    secondary = [t for t in secondary if t]
+    bad_secondary = [t for t in secondary if t.lower() in NON_ALBUM_SECONDARY]
+    if bad_secondary:
+        return bad_secondary[0], True
+    if primary.lower() in NON_ALBUM_PRIMARY:
+        return primary, True
+    if _COMPILATION_TITLE.search(album.get("title") or ""):
+        return "Compilation", True
+    return primary or "Album", False
+
+
+def _slim(albums: list[dict]) -> list[dict]:
+    out = []
+    for a in albums or []:
+        tracks = [t.get("trackName") or t.get("title") or ""
+                  for m in (a.get("media") or []) for t in (m.get("tracks") or [])]
+        out.append({"title": a.get("title", ""), "albumType": a.get("albumType", ""),
+                    "secondaryTypes": a.get("secondaryTypes") or [],
+                    "releaseDate": a.get("releaseDate"), "tracks": [t for t in tracks if t]})
+    return out
+
+
+def clear_lookup_cache() -> None:
+    _artist_cache.clear()
+    _albums_cache.clear()
+
+
 async def validate_album_in_lidarr(
     artist_name: str,
     album_name: str,
     base_url: str,
     api_key: str,
+    transport=None,
 ) -> dict:
     """
     Check whether Lidarr can find this artist+album before we add it to the queue.
@@ -277,13 +332,15 @@ async def validate_album_in_lidarr(
         "found": bool,
         "lidarr_artist_name": str,
         "lidarr_album_name": str,
-        "album_type": str,       # "Album" | "Single" | "EP" | "Compilation" | ...
-        "is_compilation": bool,
+        "album_type": str,       # "Album" | "Single" | "EP" | "Compilation" | "Live" | ...
+        "is_compilation": bool,  # True for anything that isn't a studio album/EP
+        "release_year": int | None,
         "foreign_artist_id": str,
         "track_count": int,
         "track_names": list[str],
       }
     """
+    import time
     import httpx
 
     headers = {"X-Api-Key": api_key}
@@ -293,110 +350,81 @@ async def validate_album_in_lidarr(
         "lidarr_album_name": "",
         "album_type": "",
         "is_compilation": False,
+        "release_year": None,
         "foreign_artist_id": "",
         "track_count": 0,
         "track_names": [],
     }
+    now = time.time()
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            # Step 1: look up artist
-            r = await client.get(
-                f"{base_url}/api/v1/artist/lookup",
-                headers=headers,
-                params={"term": artist_name},
-            )
-            if r.status_code != 200 or not r.json():
-                return result
+        async with httpx.AsyncClient(timeout=30.0, transport=transport) as client:
+            # Step 1: look up artist (cached)
+            akey = (artist_name or "").strip().lower()
+            hit = _artist_cache.get(akey)
+            if hit and now - hit[0] < _LOOKUP_TTL:
+                best_artist = hit[1]
+            else:
+                r = await client.get(f"{base_url}/api/v1/artist/lookup", headers=headers,
+                                     params={"term": artist_name})
+                if r.status_code != 200:
+                    return result          # transient: don't cache
+                best_artist, best_score = None, 0.0
+                for c in (r.json() or [])[:5]:
+                    score = _similarity(c.get("artistName", ""), artist_name)
+                    if score > best_score:
+                        best_score, best_artist = score, c
+                if best_score < 0.7:
+                    best_artist = None
+                if best_artist:
+                    best_artist = {"artistName": best_artist.get("artistName", ""),
+                                   "foreignArtistId": best_artist.get("foreignArtistId", "")}
+                _artist_cache[akey] = (now, best_artist)
 
-            candidates = r.json()
-            # Find best artist match
-            best_artist = None
-            best_score = 0.0
-            for c in candidates[:5]:
-                score = _similarity(c.get("artistName", ""), artist_name)
-                if score > best_score:
-                    best_score = score
-                    best_artist = c
-
-            if not best_artist or best_score < 0.7:
+            if not best_artist or not best_artist.get("foreignArtistId"):
                 log.debug(f"  Lidarr validation: no good artist match for '{artist_name}'")
                 return result
-
+            foreign_id = best_artist["foreignArtistId"]
             result["lidarr_artist_name"] = best_artist.get("artistName", "")
-            result["foreign_artist_id"] = best_artist.get("foreignArtistId", "")
+            result["foreign_artist_id"] = foreign_id
 
-            # Step 2: look up albums for this artist via MusicBrainz ID
-            foreign_id = best_artist.get("foreignArtistId", "")
-            if not foreign_id:
-                return result
-
-            alb_r = await client.get(
-                f"{base_url}/api/v1/album/lookup",
-                headers=headers,
-                params={"term": f"lidarr:{foreign_id}"},
-            )
-            if alb_r.status_code != 200:
-                return result
-
-            albums = alb_r.json()
-            if not albums:
-                return result
-
-            # Find best album match — filter out compilations first
-            COMPILATION_TYPES = {"compilation", "soundtrack", "mixtape/street"}
-            COMPILATION_TITLE_PATTERNS = re.compile(
-                r"\b(greatest hits?|best of|essential|collection|anthology"
-                r"|platinum|gold|singles|hits|complete|definitive)\b",
-                re.IGNORECASE,
-            )
-
-            studio_albums = [
-                a for a in albums
-                if a.get("albumType", "").lower() not in COMPILATION_TYPES
-                and not COMPILATION_TITLE_PATTERNS.search(a.get("title", ""))
-            ]
-
-            search_pool = studio_albums if studio_albums else albums
-
-            # Score all albums against requested album name
-            if album_name:
-                scored = [(a, _similarity(a.get("title", ""), album_name)) for a in search_pool]
-                scored.sort(key=lambda x: x[1], reverse=True)
-                best_score = scored[0][1] if scored else 0.0
-                best_album = scored[0][0] if best_score > 0.55 else None
+            # Step 2: the artist's release groups (cached, slimmed)
+            hit = _albums_cache.get(foreign_id)
+            if hit and now - hit[0] < _LOOKUP_TTL:
+                albums = hit[1]
             else:
-                # No album name specified — don't silently pick a random album.
-                # Return found=False so the caller queues the artist without
-                # a specific album target. _send_to_lidarr handles artist-only adds.
-                log.debug(f"  Lidarr validation: no album_name for '{artist_name}', skipping album match")
+                alb_r = await client.get(f"{base_url}/api/v1/album/lookup", headers=headers,
+                                         params={"term": f"lidarr:{foreign_id}"})
+                if alb_r.status_code != 200:
+                    return result
+                albums = _slim(alb_r.json())
+                _albums_cache[foreign_id] = (now, albums)
+            if not albums or not album_name:
                 return result
 
-            if not best_album:
+            # Best title match.  Prefer a studio album when titles tie (a title
+            # track single and its album share a name).
+            scored = [(_similarity(a.get("title", ""), album_name), not release_kind(a)[1], a)
+                      for a in albums]
+            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            if not scored or scored[0][0] <= 0.55:
                 log.debug(f"  Lidarr validation: no album match for '{album_name}' by '{artist_name}'")
                 return result
-
-            album_type = best_album.get("albumType", "")
-            is_comp = (
-                album_type.lower() in COMPILATION_TYPES
-                or bool(COMPILATION_TITLE_PATTERNS.search(best_album.get("title", "")))
-            )
-
-            # Extract track names from media/tracks
-            track_names: list[str] = []
-            for medium in best_album.get("media", []):
-                for track in medium.get("tracks", []):
-                    name = track.get("trackName") or track.get("title") or ""
-                    if name:
-                        track_names.append(name)
-
+            best_album = scored[0][2]
+            kind, not_album = release_kind(best_album)
+            year = None
+            try:
+                year = int((best_album.get("releaseDate") or "")[:4]) or None
+            except ValueError:
+                pass
             result.update({
                 "found": True,
                 "lidarr_album_name": best_album.get("title", ""),
-                "album_type": album_type,
-                "is_compilation": is_comp,
-                "track_count": len(track_names),
-                "track_names": track_names,
+                "album_type": kind,
+                "is_compilation": not_album,
+                "release_year": year,
+                "track_count": len(best_album["tracks"]),
+                "track_names": best_album["tracks"],
             })
 
     except Exception as e:

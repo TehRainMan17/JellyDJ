@@ -338,7 +338,11 @@ function QueueCard({ item, onAction, onSendToLidarr, onDelete, onPin, activeTab,
               </div>
               <div className="text-xs truncate mt-0.5" style={{ color:'var(--text-secondary)' }}>
                 {item.album_name || <span style={{ color:'var(--text-muted)', fontStyle:'italic' }}>album unknown</span>}
-                {item.release_year && <span style={{ color:'var(--text-muted)' }}> · {item.release_year}</span>}
+                {(item.evidence?.release_type || item.release_year) && (
+                  <span style={{ color:'var(--text-muted)' }}>
+                    {' · '}{[item.evidence?.release_type, item.release_year].filter(Boolean).join(' · ')}
+                  </span>
+                )}
               </div>
             </div>
             <div className="flex items-center gap-2 flex-shrink-0">

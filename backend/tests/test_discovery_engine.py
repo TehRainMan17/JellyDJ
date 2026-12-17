@@ -864,3 +864,128 @@ def test_existing_artist_hidden_release_type_is_explained():
     r = _send(fake, "All the Best")
     assert r["ok"] is False and "Compilation" in r["message"] and "metadata profile" in r["message"]
     assert "AlbumSearch" not in fake.commands()
+
+
+def test_populate_holds_no_write_lock_during_network_calls(db, monkeypatch):
+    """
+    Regression: the pending-queue wipe used to open a SQLite write transaction
+    that stayed open through every Lidarr/Deezer call (minutes), so login and
+    token refresh — both writes — timed out and users were logged out.
+    """
+    from routers import discovery as D
+    _seed_world(db)
+    db.add(DiscoveryQueueItem(user_id=USER, artist_name="Stale", album_name="Pending", status="pending"))
+    db.commit()
+    seen = []
+
+    def _probe(artist, title):
+        # Mid-run (this is where network calls happen): nothing written yet.
+        seen.append((db.query(DiscoveryQueueItem).filter_by(artist_name="Stale").count(),
+                     bool(db.new or db.dirty or db.deleted)))
+        return None
+
+    monkeypatch.setattr(D, "_release_kind", _probe)
+    added = asyncio.run(D._populate_queue_for_user(USER, db, limit=3))
+    assert seen and all(stale == 1 and not staged for stale, staged in seen)
+    assert added >= 1
+    assert db.query(DiscoveryQueueItem).filter_by(artist_name="Stale").count() == 0
+    assert db.query(DiscoveryQueueItem).filter_by(user_id=USER, status="pending").count() == added
+
+
+# ── Lidarr validation: release types, caching, parallel prefetch ─────────────
+
+def _lookup_lidarr(albums, calls):
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/api/v1/artist/lookup":
+            return httpx.Response(200, json=[{"artistName": "Tina Turner", "foreignArtistId": "mb-tt"}])
+        if request.url.path == "/api/v1/album/lookup":
+            return httpx.Response(200, json=albums)
+        return httpx.Response(404)
+    return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def _fresh_lookup_cache():
+    from services.library_dedup import clear_lookup_cache
+    clear_lookup_cache()
+    yield
+    clear_lookup_cache()
+
+
+@pytest.mark.parametrize("album,kind,bad", [
+    ({"title": "Simply the Best", "albumType": "Album", "secondaryTypes": [{"id": 1, "name": "Compilation"}]},
+     "Compilation", True),
+    ({"title": "The Subway", "albumType": "Single", "secondaryTypes": []}, "Single", True),
+    ({"title": "Tina Live", "albumType": "Album", "secondaryTypes": ["Live"]}, "Live", True),
+    ({"title": "Private Dancer", "albumType": "Album", "secondaryTypes": []}, "Album", False),
+    ({"title": "Chappell EP", "albumType": "EP", "secondaryTypes": []}, "EP", False),
+])
+def test_release_kind_reads_secondary_types(album, kind, bad):
+    from services.library_dedup import release_kind
+    assert release_kind(album) == (kind, bad)
+
+
+def test_validation_flags_secondary_compilation_and_caches(_fresh_lookup_cache):
+    from services.library_dedup import validate_album_in_lidarr
+    calls = []
+    albums = [{"title": "Simply the Best", "albumType": "Album", "releaseDate": "1991-10-21",
+               "secondaryTypes": [{"name": "Compilation"}], "media": []},
+              {"title": "Private Dancer", "albumType": "Album", "releaseDate": "1984-05-29",
+               "secondaryTypes": [], "media": [{"tracks": [{"title": "What's Love Got to Do with It"}]}]}]
+    t = _lookup_lidarr(albums, calls)
+    v = asyncio.run(validate_album_in_lidarr("Tina Turner", "Simply the Best", "http://l", "k", transport=t))
+    assert v["found"] and v["is_compilation"] and v["album_type"] == "Compilation"
+    v = asyncio.run(validate_album_in_lidarr("Tina Turner", "Private Dancer", "http://l", "k", transport=t))
+    assert v["found"] and not v["is_compilation"] and v["release_year"] == 1984
+    assert v["track_names"] == ["What's Love Got to Do with It"]
+    assert calls == ["/api/v1/artist/lookup", "/api/v1/album/lookup"]      # 2nd call fully cached
+
+
+def test_validation_prefers_album_over_same_named_single(_fresh_lookup_cache):
+    from services.library_dedup import validate_album_in_lidarr
+    albums = [{"title": "Thriller", "albumType": "Single", "secondaryTypes": [], "media": []},
+              {"title": "Thriller", "albumType": "Album", "releaseDate": "1982-11-30",
+               "secondaryTypes": [], "media": []}]
+    v = asyncio.run(validate_album_in_lidarr("Tina Turner", "Thriller", "http://l", "k",
+                                             transport=_lookup_lidarr(albums, [])))
+    assert v["found"] and not v["is_compilation"] and v["album_type"] == "Album"
+
+
+def test_populate_uses_lidarr_types_and_records_them(db, monkeypatch):
+    from routers import discovery as D
+    import services.library_dedup as LD
+    _seed_world(db)
+    comp = E.DiscoveryRec(artist_name="Newbie", album_name="Hits Box", release_year=None,
+                          popularity_score=95, image_url=None, why="x", source_artist="Alpha",
+                          source_affinity=90, lane="gap", evidence={})
+    real = E.DiscoveryRec(artist_name="Newbie", album_name="Real Album", release_year=None,
+                          popularity_score=80, image_url=None, why="y", source_artist="Alpha",
+                          source_affinity=90, lane="gap", evidence={})
+    monkeypatch.setattr(E, "recommend", lambda *a, **k: [comp, real])
+    from crypto import encrypt
+    from models import ConnectionSettings
+    db.add(ConnectionSettings(service="lidarr", base_url="http://l", api_key_encrypted=encrypt("k")))
+    db.commit()
+
+    async def fake_validate(artist, album, base, key, transport=None):
+        bad = album == "Hits Box"
+        return {"found": True, "lidarr_artist_name": artist, "lidarr_album_name": album,
+                "album_type": "Compilation" if bad else "Album", "is_compilation": bad,
+                "release_year": 2001, "foreign_artist_id": "x", "track_count": 0, "track_names": []}
+    monkeypatch.setattr(LD, "validate_album_in_lidarr", fake_validate)
+    deezer_calls = []
+    monkeypatch.setattr(D, "_release_kind", lambda a, t: deezer_calls.append(t))
+
+    class _NoLidarr:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, *a, **k): return httpx.Response(200, json=[])
+    monkeypatch.setattr(D.httpx, "AsyncClient", _NoLidarr)
+
+    asyncio.run(D._populate_queue_for_user(USER, db, limit=2))
+    items = db.query(DiscoveryQueueItem).filter_by(status="pending").all()
+    assert [i.album_name for i in items] == ["Real Album"]
+    assert json.loads(items[0].evidence)["release_type"] == "Album" and items[0].release_year == 2001
+    assert deezer_calls == []          # Lidarr knew both → no Deezer fallback

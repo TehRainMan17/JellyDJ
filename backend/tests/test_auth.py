@@ -173,8 +173,13 @@ class TestAccessToken:
 
     def test_tampered_signature_raises_jwt_error(self):
         token = create_access_token(self._payload())
-        # Flip the last character of the signature segment
-        tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+        # Change a character in the MIDDLE of the signature.  (The last
+        # base64url char of an HS256 signature carries 2 padding bits that
+        # decoders ignore, so swapping it was a no-op ~1 run in 16.)
+        head, payload, sig = token.split(".")
+        i = len(sig) // 2
+        sig = sig[:i] + ("A" if sig[i] != "A" else "B") + sig[i + 1:]
+        tampered = ".".join((head, payload, sig))
         with pytest.raises(JWTError):
             decode_access_token(tampered)
 
