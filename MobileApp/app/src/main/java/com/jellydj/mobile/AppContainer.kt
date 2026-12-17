@@ -86,4 +86,5 @@ class AppContainer(
     val vibeRepository: VibeRepository = FakeVibeRepository()
     val playerController: PlayerController = JellyDjPlayerController(context)
     val homeRepository = com.jellydj.mobile.home.HomeRepository(context, api, sessionStore)
+    val favoritesRepository = com.jellydj.mobile.player.FavoritesRepository(api)
 }

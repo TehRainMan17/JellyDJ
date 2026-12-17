@@ -1,6 +1,7 @@
 package com.jellydj.mobile.core.network
 
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Query
@@ -206,6 +207,8 @@ data class PlaybackReportDto(
 
 data class OkDto(val ok: Boolean = false)
 
+data class FavoriteDto(val item_id: String, val is_favorite: Boolean)
+
 interface JellyDjApi {
     @GET("api/health")
     suspend fun health(): HealthResponse
@@ -333,4 +336,13 @@ interface JellyDjApi {
 
     @POST("api/mobile/playback/stop")
     suspend fun playbackStop(@Body body: PlaybackReportDto): OkDto
+
+    @GET("api/mobile/favorites/{itemId}")
+    suspend fun favorite(@Path("itemId") itemId: String): FavoriteDto
+
+    @POST("api/mobile/favorites/{itemId}")
+    suspend fun addFavorite(@Path("itemId") itemId: String): FavoriteDto
+
+    @DELETE("api/mobile/favorites/{itemId}")
+    suspend fun removeFavorite(@Path("itemId") itemId: String): FavoriteDto
 }

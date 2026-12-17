@@ -19,6 +19,14 @@ _Nothing pending._
 
 ---
 
+## [1.8.0] — 2026-12-17
+
+### Added
+- `!!` **Heart songs from the mobile app and Android Auto.** Now Playing has a heart beside the title, and Android Auto, the notification and the lock screen get a heart button. A heart sets the song as a favourite in Jellyfin, as you, and counts toward recommendations right away instead of after the next library scan. It's one heart everywhere: heart a song in the car and the phone shows it. Each new song re-reads its heart from Jellyfin, so hearts set in Jellyfin's own apps show too. If a heart can't be saved it switches back and the app says why. Needs server 1.8.0 and app 0.4.0.
+- `~~` New endpoints `GET`/`POST`/`DELETE /api/mobile/favorites/{item_id}`. They use the same stored-token fallback as the stream proxy, try Jellyfin's newer favourites route and then the older per-user one, and accept only Jellyfin item ids. Tests cover both routes, token fallback, the stored-value fallback when Jellyfin is down, and id validation.
+
+---
+
 ## [1.7.0] — 2026-12-17
 
 ### Added

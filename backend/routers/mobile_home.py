@@ -9,6 +9,8 @@ Mobile API v2 — everything the phone app and Android Auto need on launch.
   POST /api/mobile/playback/{start|progress|stop}
                                            report playback → Jellyfin (play counts,
                                            webhook → skip/completion learning)
+  GET|POST|DELETE /api/mobile/favorites/{item_id}
+                                           read / heart / un-heart a track in Jellyfin
   GET  /api/mobile/art/{item_id}?s=        signed, token-less artwork for Android
                                            Auto (its image loader can't send auth)
 
@@ -35,9 +37,13 @@ from starlette.responses import Response
 from auth import UserContext, get_current_user
 from database import get_db
 from routers.mobile import (
+    JELLYFIN_SESSION_GONE,
     MobileTrack,
     _active_jellyfin_user_token,
     _jellydj_base_url,
+    _jellyfin_connection,
+    _jellyfin_user_tokens,
+    _mark_jellyfin_token_dead,
     _stream_url_for_item,
     _try_active_jellyfin_user_token,
     _try_jellyfin_connection,
@@ -379,6 +385,126 @@ async def playback_stop(r: PlaybackReport, user: UserContext = Depends(get_curre
                         db: Session = Depends(get_db)):
     ok = await _report(db, user.user_id, "/Sessions/Playing/Stopped", _body(r))
     return {"ok": ok}
+
+
+# ── Favourites (the heart) ───────────────────────────────────────────────────
+
+class FavoriteState(BaseModel):
+    item_id: str
+    is_favorite: bool
+
+
+_ITEM_ID_RE = re.compile(r"[0-9a-fA-F-]{32,36}")
+
+
+def _check_item_id(item_id: str) -> None:
+    # The id goes into a Jellyfin URL; a decoded "?" or "/" must not reach it.
+    if not _ITEM_ID_RE.fullmatch(item_id):
+        raise HTTPException(status_code=400, detail="Not a Jellyfin item id")
+
+
+def _favorite_paths(user_id: str, item_id: str) -> list[str]:
+    # Jellyfin 10.9+ route first, then the per-user route older servers use.
+    return [f"/UserFavoriteItems/{item_id}?userId={user_id}", f"/Users/{user_id}/FavoriteItems/{item_id}"]
+
+
+def _item_paths(user_id: str, item_id: str) -> list[str]:
+    return [f"/Users/{user_id}/Items/{item_id}", f"/Items/{item_id}?userId={user_id}"]
+
+
+async def _jellyfin_as_user(db: Session, user_id: str, method: str, paths: list[str],
+                            client: httpx.AsyncClient) -> httpx.Response:
+    """
+    Call Jellyfin as the user.  Tries each stored Jellyfin token, best first, and
+    drops any Jellyfin rejects (as the stream proxy does).  For each token, tries
+    the paths in order, moving on when a route doesn't exist on this server.
+    """
+    base = _jellyfin_connection(db)
+    for token in _jellyfin_user_tokens(user_id, db):
+        resp = None
+        for path in paths:
+            resp = await client.request(method, f"{base}{path}", headers={"X-Emby-Token": token})
+            if resp.status_code not in (404, 405):
+                break
+        if resp.status_code in (401, 403):
+            _mark_jellyfin_token_dead(token)
+            log.warning("Favourite: Jellyfin rejected a stored token for user %s; trying the next", user_id[:8])
+            continue
+        return resp
+    # Not 401: the app would answer that by refreshing its JellyDJ token, which can't help.
+    raise HTTPException(status_code=JELLYFIN_SESSION_GONE, detail="Jellyfin session expired. Please sign in again.")
+
+
+def _store_favorite(db: Session, user_id: str, item_id: str, value: bool) -> None:
+    """Mirror the heart locally so recommendations use it now, not after the next index run."""
+    from models import Play, TrackScore
+    from services.taste.model import invalidate
+    for model in (Play, TrackScore):
+        db.query(model).filter(model.user_id == user_id, model.jellyfin_item_id == item_id) \
+            .update({"is_favorite": value}, synchronize_session=False)
+    db.commit()
+    invalidate(user_id)
+
+
+def _local_favorite(db: Session, user_id: str, item_id: str) -> bool:
+    from models import Play
+    row = db.query(Play.is_favorite).filter(Play.user_id == user_id, Play.jellyfin_item_id == item_id).first()
+    return bool(row and row[0])
+
+
+async def get_favorite(db: Session, user_id: str, item_id: str, client: httpx.AsyncClient) -> bool:
+    _check_item_id(item_id)
+    try:
+        resp = await _jellyfin_as_user(db, user_id, "GET", _item_paths(user_id, item_id), client)
+    except httpx.HTTPError as exc:
+        log.info("Favourite state for %s: Jellyfin unreachable (%s); using stored value", item_id, exc)
+        return _local_favorite(db, user_id, item_id)
+    if resp.status_code == 404:
+        raise HTTPException(status_code=404, detail="Track not found in Jellyfin")
+    if resp.status_code != 200:
+        return _local_favorite(db, user_id, item_id)
+    return bool((resp.json().get("UserData") or {}).get("IsFavorite", False))
+
+
+async def set_favorite(db: Session, user_id: str, item_id: str, value: bool,
+                       client: httpx.AsyncClient) -> bool:
+    _check_item_id(item_id)
+    try:
+        resp = await _jellyfin_as_user(db, user_id, "POST" if value else "DELETE",
+                                       _favorite_paths(user_id, item_id), client)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Can't reach Jellyfin") from exc
+    if resp.status_code == 404:
+        raise HTTPException(status_code=404, detail="Track not found in Jellyfin")
+    if resp.status_code not in (200, 204):
+        raise HTTPException(status_code=502, detail=f"Jellyfin answered {resp.status_code}")
+    try:
+        result = bool(resp.json().get("IsFavorite", value))
+    except ValueError:
+        result = value
+    _store_favorite(db, user_id, item_id, result)
+    return result
+
+
+@router.get("/favorites/{item_id}", response_model=FavoriteState)
+async def favorite_state(item_id: str, user: UserContext = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        return FavoriteState(item_id=item_id, is_favorite=await get_favorite(db, user.user_id, item_id, client))
+
+
+@router.post("/favorites/{item_id}", response_model=FavoriteState)
+async def add_favorite(item_id: str, user: UserContext = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        return FavoriteState(item_id=item_id, is_favorite=await set_favorite(db, user.user_id, item_id, True, client))
+
+
+@router.delete("/favorites/{item_id}", response_model=FavoriteState)
+async def remove_favorite(item_id: str, user: UserContext = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        return FavoriteState(item_id=item_id, is_favorite=await set_favorite(db, user.user_id, item_id, False, client))
 
 
 # ── Voice / search-to-play ───────────────────────────────────────────────────

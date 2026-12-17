@@ -16,12 +16,15 @@ import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaLibraryService.LibraryParams
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -54,6 +57,10 @@ import kotlinx.coroutines.withTimeout
  * Every "container" (mix:, album:, artist:, playlist:) is a *playable* item; when Android
  * Auto hands it back, onAddMediaItems expands it into its tracks. That's what makes the car
  * one-tap: pick a tile, music starts.
+ *
+ * Heart: the playing track gets a heart button (Android Auto, notification, lock screen)
+ * that toggles it as a Jellyfin favourite, shared with the app's own heart through
+ * FavoritesRepository.
  *
  * Car start: when Android Auto (or a Bluetooth play button) asks to play with an empty
  * queue, onPlaybackResumption resumes the last queue if it's recent, otherwise starts a
@@ -137,6 +144,8 @@ class JellyDjPlaybackService : MediaLibraryService() {
                 .apply { setSmallIcon(R.drawable.ic_notification) }
         )
 
+        observeFavorites()
+
         // Keep the car's "For You" tab fresh: when the feed changes, tell browsers.
         scope.launch {
             container.homeRepository.feed.collect { feed ->
@@ -151,6 +160,35 @@ class JellyDjPlaybackService : MediaLibraryService() {
     // ── Session callback ────────────────────────────────────────────────────
 
     private inner class Callback : MediaLibrarySession.Callback {
+
+        /** Every controller (Android Auto, the notification, the app) may use the heart. */
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+                .buildUpon().add(FAVORITE_COMMAND).build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands)
+                .setCustomLayout(favoriteLayout())
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            if (customCommand.customAction != FAVORITE_ACTION) {
+                return super.onCustomCommand(session, controller, customCommand, args)
+            }
+            val id = heartableId()
+                ?: return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE))
+            AaTelemetry.log("favorite_toggle", mapOf("caller" to controller.packageName))
+            scope.launch { container.favoritesRepository.toggle(id) }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
@@ -479,6 +517,37 @@ class JellyDjPlaybackService : MediaLibraryService() {
         }
     }
 
+    // ── Heart (Jellyfin favourite) ──────────────────────────────────────────
+
+    /** The playing track's id, if it is a track that can be hearted. */
+    private fun heartableId(): String? =
+        player.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() && !isContainer(it) }
+
+    private fun favoriteLayout(): ImmutableList<CommandButton> {
+        val id = heartableId() ?: return ImmutableList.of()
+        val hearted = container.favoritesRepository.favorites.value[id] == true
+        return ImmutableList.of(
+            CommandButton.Builder()
+                .setDisplayName(if (hearted) "Remove from favourites" else "Add to favourites")
+                .setIconResId(if (hearted) R.drawable.ic_heart else R.drawable.ic_heart_outline)
+                .setSessionCommand(FAVORITE_COMMAND)
+                .build()
+        )
+    }
+
+    private fun observeFavorites() {
+        val favorites = container.favoritesRepository
+        player.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                session?.setCustomLayout(favoriteLayout())
+                // Re-read from the server: it may have been hearted in another Jellyfin app.
+                heartableId()?.let { id -> scope.launch { favorites.refresh(id) } }
+            }
+        })
+        scope.launch { favorites.favorites.collect { session?.setCustomLayout(favoriteLayout()) } }
+        heartableId()?.let { id -> scope.launch { favorites.refresh(id) } }
+    }
+
     private fun observeQueueForResume() {
         player.addListener(object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
@@ -521,6 +590,9 @@ class JellyDjPlaybackService : MediaLibraryService() {
         const val ARTIST_PREFIX = "artist:"
         const val PLAYLIST_PREFIX = "playlist:"
         const val DEFAULT_MIX = "your_mix"
+
+        const val FAVORITE_ACTION = "com.jellydj.mobile.TOGGLE_FAVORITE"
+        private val FAVORITE_COMMAND = SessionCommand(FAVORITE_ACTION, Bundle.EMPTY)
 
         private const val STYLE_LIST = 1
         private const val STYLE_GRID = 2

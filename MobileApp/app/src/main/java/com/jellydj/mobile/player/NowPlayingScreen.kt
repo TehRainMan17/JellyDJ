@@ -1,5 +1,6 @@
 package com.jellydj.mobile.player
 
+import android.widget.Toast
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -22,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -36,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -68,6 +72,8 @@ fun NowPlayingScreen(
 ) {
     val state by playerViewModel.uiState.collectAsState()
     val queue by playerViewModel.queue.collectAsState()
+    val isFavorite by playerViewModel.isCurrentFavorite.collectAsState()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val swipeOffset = remember { Animatable(0f) }
     var showQueue by remember { mutableStateOf(false) }
@@ -79,6 +85,12 @@ fun NowPlayingScreen(
         currentPos + 1 < queue.size -> queue[currentPos + 1]
         state.repeatMode == Player.REPEAT_MODE_ALL && queue.size > 1 -> queue.first()
         else -> null
+    }
+
+    LaunchedEffect(Unit) {
+        playerViewModel.favoriteErrors.collect { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     if (showQueue) {
@@ -193,9 +205,13 @@ fun NowPlayingScreen(
 
             Spacer(Modifier.height(4.dp))
 
-            // Track metadata
-            Column(
+            // Track metadata, with the heart beside it
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+            Column(
+                modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Text(
@@ -230,6 +246,18 @@ fun NowPlayingScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+            IconButton(
+                onClick = playerViewModel::toggleFavorite,
+                enabled = state.currentMediaId != null
+            ) {
+                Icon(
+                    imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    contentDescription = if (isFavorite) "Remove from favourites" else "Add to favourites",
+                    tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
             }
 
             SeekBar(

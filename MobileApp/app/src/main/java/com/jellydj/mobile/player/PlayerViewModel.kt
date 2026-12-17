@@ -16,12 +16,19 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.jellydj.mobile.JellyDjApplication
 import com.jellydj.mobile.core.model.Track
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -64,6 +71,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** The queue in the order it will play (shuffle order when shuffle is on). */
     private val _queue = MutableStateFlow<List<QueueEntry>>(emptyList())
     val queue: StateFlow<List<QueueEntry>> = _queue.asStateFlow()
+
+    private val favorites = (app as JellyDjApplication).appContainer.favoritesRepository
+
+    /** Whether the playing track is hearted (a Jellyfin favourite). */
+    val isCurrentFavorite: StateFlow<Boolean> =
+        combine(_uiState.map { it.currentMediaId }.distinctUntilChanged(), favorites.favorites) { id, favs ->
+            id != null && favs[id] == true
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** Messages for hearts that didn't save. */
+    val favoriteErrors: SharedFlow<String> = favorites.errors
 
     private var controller: MediaController? = null
     private lateinit var controllerFuture: ListenableFuture<MediaController>
@@ -249,6 +267,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekTo(ms: Long) = controller?.seekTo(ms)
+
+    /** Heart or un-heart the playing track in Jellyfin. */
+    fun toggleFavorite() {
+        val id = _uiState.value.currentMediaId?.takeIf { it.isNotBlank() } ?: return
+        viewModelScope.launch { favorites.toggle(id) }
+    }
 
     /** Jump to an item already in the queue, keeping the rest of the queue as it is. */
     fun skipToQueueItem(index: Int) {
