@@ -16,6 +16,7 @@ import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
@@ -34,6 +35,9 @@ import com.jellydj.mobile.R
 import com.jellydj.mobile.core.debug.AaTelemetry
 import com.jellydj.mobile.core.model.Track
 import com.jellydj.mobile.core.network.HomeDto
+import com.jellydj.mobile.player.CarMediaIds.PLAYLIST_TRACK_PREFIX
+import com.jellydj.mobile.player.CarMediaIds.PLAY_ALL_PREFIX
+import com.jellydj.mobile.player.CarMediaIds.SHUFFLE_PREFIX
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,11 +56,16 @@ import kotlinx.coroutines.withTimeout
  *   For You    Smart Mixes (Your Mix, Daily Mixes, Discover Weekly, …) — tap = play
  *   Recent     Jump back in + recently added albums                     — tap = play album
  *   Artists    Your top artists                                         — tap = artist radio
- *   Playlists  Jellyfin playlists                                       — tap = play
+ *   Playlists  Jellyfin playlists                                       — tap = open
  *
- * Every "container" (mix:, album:, artist:, playlist:) is a *playable* item; when Android
- * Auto hands it back, onAddMediaItems expands it into its tracks. That's what makes the car
- * one-tap: pick a tile, music starts.
+ * Every "container" (mix:, album:, artist:) is a *playable* item; when Android Auto hands
+ * it back, onAddMediaItems expands it into its tracks. That's what makes the car one-tap:
+ * pick a tile, music starts. Playlists are the exception: a playlist opens to "Shuffle",
+ * "Play in order" and its songs (ids in CarMediaIds), handled in onSetMediaItems.
+ *
+ * Shuffle: the player gets a shuffle button beside the heart. Whenever shuffle turns on or
+ * the queue is replaced while it is on, the shuffle order is rebuilt to start with the
+ * playing song (ShuffleOrders), so no song is skipped.
  *
  * Heart: the playing track gets a heart button (Android Auto, notification, lock screen)
  * that toggles it as a Jellyfin favourite, shared with the app's own heart through
@@ -85,6 +94,14 @@ class JellyDjPlaybackService : MediaLibraryService() {
     // mediaId → fully-resolved playable item. Media3 strips URIs when a controller (Android
     // Auto) hands a tapped item back, so we re-attach them in onAddMediaItems.
     private val playableById = mutableMapOf<String, MediaItem>()
+
+    // Playlist tracks, briefly cached: opening a playlist in the car and then tapping
+    // "Shuffle" or a song would otherwise fetch the same playlist twice.
+    private val playlistCache = mutableMapOf<String, Pair<Long, List<Track>>>()
+
+    // Smart Shuffle order for the queue "Shuffle" is about to set; applied once it lands.
+    private var pendingShuffleOrder: IntArray? = null
+    private var queueReplaced = false
 
     private val container get() = (application as JellyDjApplication).appContainer
 
@@ -145,6 +162,7 @@ class JellyDjPlaybackService : MediaLibraryService() {
         )
 
         observeFavorites()
+        observeShuffle()
 
         // Keep the car's "For You" tab fresh: when the feed changes, tell browsers.
         scope.launch {
@@ -161,16 +179,16 @@ class JellyDjPlaybackService : MediaLibraryService() {
 
     private inner class Callback : MediaLibrarySession.Callback {
 
-        /** Every controller (Android Auto, the notification, the app) may use the heart. */
+        /** Every controller (Android Auto, the notification, the app) may use heart and shuffle. */
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
             val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
-                .buildUpon().add(FAVORITE_COMMAND).build()
+                .buildUpon().add(FAVORITE_COMMAND).add(SHUFFLE_COMMAND).build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(commands)
-                .setCustomLayout(favoriteLayout())
+                .setCustomLayout(playerLayout())
                 .build()
         }
 
@@ -180,6 +198,12 @@ class JellyDjPlaybackService : MediaLibraryService() {
             customCommand: SessionCommand,
             args: Bundle
         ): ListenableFuture<SessionResult> {
+            if (customCommand.customAction == SHUFFLE_ACTION) {
+                player.shuffleModeEnabled = !player.shuffleModeEnabled
+                AaTelemetry.log("shuffle_toggle", mapOf("caller" to controller.packageName,
+                    "on" to player.shuffleModeEnabled))
+                return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
             if (customCommand.customAction != FAVORITE_ACTION) {
                 return super.onCustomCommand(session, controller, customCommand, args)
             }
@@ -266,6 +290,10 @@ class JellyDjPlaybackService : MediaLibraryService() {
                     !query.isNullOrBlank() || (item.mediaId.isBlank() && item.localConfiguration == null) ->
                         out += playVoice(query.orEmpty())
                     isContainer(item.mediaId) -> out += expand(item.mediaId)
+                    item.mediaId.startsWith(PLAYLIST_TRACK_PREFIX) ->
+                        CarMediaIds.parsePlaylistTrack(item.mediaId)?.let { (pid, i) ->
+                            playlistItems(pid).getOrNull(i)?.let { out += it }
+                        }
                     item.localConfiguration?.uri != null -> out += item
                     else -> playableById[item.mediaId]?.let { out += it }
                 } } catch (e: Exception) {
@@ -275,6 +303,52 @@ class JellyDjPlaybackService : MediaLibraryService() {
             AaTelemetry.log("add_items", mapOf("caller" to controller.packageName,
                 "requested" to mediaItems.size, "resolved" to out.size))
             out
+        }
+
+        /**
+         * A playlist's "Shuffle", "Play in order" and songs (CarMediaIds) each set the whole
+         * playlist as the queue; they differ in where it starts and in the shuffle mode.
+         * Anything else goes the default way, through onAddMediaItems.
+         */
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val id = mediaItems.singleOrNull()?.mediaId.orEmpty()
+            if (!id.startsWith(SHUFFLE_PREFIX) && !id.startsWith(PLAY_ALL_PREFIX) &&
+                !id.startsWith(PLAYLIST_TRACK_PREFIX)) {
+                return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
+            }
+            return scope.future {
+                AaTelemetry.log("set_playlist", mapOf("caller" to controller.packageName, "id" to id))
+                when {
+                    id.startsWith(SHUFFLE_PREFIX) -> {
+                        val pid = id.removePrefix(SHUFFLE_PREFIX)
+                        val items = playlistItems(pid)
+                        val order = ShuffleOrders.smart(playlistTracks(pid))
+                        // The queue stays in playlist order; the smart order becomes the
+                        // shuffle order, so turning shuffle off goes back to the playlist.
+                        pendingShuffleOrder = order
+                        player.shuffleModeEnabled = true
+                        MediaSession.MediaItemsWithStartPosition(items, order.firstOrNull() ?: 0, 0L)
+                    }
+                    id.startsWith(PLAY_ALL_PREFIX) -> {
+                        val items = playlistItems(id.removePrefix(PLAY_ALL_PREFIX))
+                        player.shuffleModeEnabled = false
+                        MediaSession.MediaItemsWithStartPosition(items, 0, 0L)
+                    }
+                    else -> {
+                        val (pid, index) = CarMediaIds.parsePlaylistTrack(id)
+                            ?: error("bad playlist track id: $id")
+                        val items = playlistItems(pid)
+                        MediaSession.MediaItemsWithStartPosition(
+                            items, index.coerceIn(0, (items.size - 1).coerceAtLeast(0)), 0L)
+                    }
+                }
+            }
         }
 
         override fun onPlaybackResumption(
@@ -337,9 +411,20 @@ class JellyDjPlaybackService : MediaLibraryService() {
         if (id == ROOT_ID) return rootItem()
         rootChildren().firstOrNull { it.mediaId == id }?.let { return it }
         playableById[id]?.let { return it }
+        CarMediaIds.parsePlaylistTrack(id)?.let { (pid, i) ->
+            val t = playlistCache[pid]?.second?.getOrNull(i) ?: return null
+            return playlistTrackItem(pid, i, t)
+        }
         if (!isContainer(id)) return null
         val feed = container.homeRepository.cached()
+        fun playlistArt(pid: String) = feed?.playlists?.firstOrNull { it.id == pid }?.image_url
         return when {
+            id.startsWith(SHUFFLE_PREFIX) -> id.removePrefix(SHUFFLE_PREFIX).let { pid ->
+                playableContainer(id, "Shuffle", "Smart Shuffle", playlistArt(pid), MediaMetadata.MEDIA_TYPE_PLAYLIST)
+            }
+            id.startsWith(PLAY_ALL_PREFIX) -> id.removePrefix(PLAY_ALL_PREFIX).let { pid ->
+                playableContainer(id, "Play in order", null, playlistArt(pid), MediaMetadata.MEDIA_TYPE_PLAYLIST)
+            }
             id.startsWith(MIX_PREFIX) -> {
                 val m = feed?.mixes?.firstOrNull { "$MIX_PREFIX${it.key}" == id }
                 playableContainer(id, m?.title ?: "Mix", m?.subtitle, m?.cover_urls?.firstOrNull(),
@@ -356,7 +441,7 @@ class JellyDjPlaybackService : MediaLibraryService() {
             }
             else -> {
                 val p = feed?.playlists?.firstOrNull { "$PLAYLIST_PREFIX${it.id}" == id }
-                playableContainer(id, p?.name ?: "Playlist", null, p?.image_url, MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                playlistFolder(id, p?.name ?: "Playlist", null, p?.image_url)
             }
         }
     }
@@ -401,9 +486,23 @@ class JellyDjPlaybackService : MediaLibraryService() {
             }
 
             parentId == PLAYLISTS_ID -> feed.playlists.map { p ->
-                playableContainer("$PLAYLIST_PREFIX${p.id}", p.name,
-                    if (p.track_count > 0) "${p.track_count} tracks" else null, p.image_url,
-                    MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                playlistFolder("$PLAYLIST_PREFIX${p.id}", p.name,
+                    if (p.track_count > 0) "${p.track_count} tracks" else null, p.image_url)
+            }
+
+            // Inside a playlist: Shuffle, Play in order, then its songs.
+            parentId.startsWith(PLAYLIST_PREFIX) -> {
+                val pid = parentId.removePrefix(PLAYLIST_PREFIX)
+                val tracks = playlistTracks(pid)
+                if (tracks.isEmpty()) return listOf(messageItem("This playlist is empty"))
+                val art = feed.playlists.firstOrNull { it.id == pid }?.image_url
+                val count = "${tracks.size} track${if (tracks.size != 1) "s" else ""}"
+                listOf(
+                    playableContainer(CarMediaIds.shuffle(pid), "Shuffle", "Smart Shuffle · $count", art,
+                        MediaMetadata.MEDIA_TYPE_PLAYLIST),
+                    playableContainer(CarMediaIds.playAll(pid), "Play in order", count, art,
+                        MediaMetadata.MEDIA_TYPE_PLAYLIST),
+                ) + tracks.mapIndexed { i, t -> playlistTrackItem(pid, i, t) }
             }
 
             isContainer(parentId) -> expand(parentId)
@@ -415,7 +514,8 @@ class JellyDjPlaybackService : MediaLibraryService() {
 
     private fun isContainer(id: String) =
         id.startsWith(MIX_PREFIX) || id.startsWith(ALBUM_PREFIX) ||
-            id.startsWith(ARTIST_PREFIX) || id.startsWith(PLAYLIST_PREFIX)
+            id.startsWith(ARTIST_PREFIX) || id.startsWith(PLAYLIST_PREFIX) ||
+            id.startsWith(SHUFFLE_PREFIX) || id.startsWith(PLAY_ALL_PREFIX)
 
     private suspend fun expand(id: String): List<MediaItem> {
         val repo = container.homeRepository
@@ -423,11 +523,29 @@ class JellyDjPlaybackService : MediaLibraryService() {
             id.startsWith(MIX_PREFIX) -> id.removePrefix(MIX_PREFIX).let { repo.mixTracks(it) to PlayContext.mix(it) }
             id.startsWith(ALBUM_PREFIX) -> repo.albumTracks(id.removePrefix(ALBUM_PREFIX)) to PlayContext.ALBUM
             id.startsWith(ARTIST_PREFIX) -> repo.artistRadio(id.removePrefix(ARTIST_PREFIX)) to PlayContext.RADIO
-            id.startsWith(PLAYLIST_PREFIX) -> repo.playlistTracks(id.removePrefix(PLAYLIST_PREFIX)) to PlayContext.PLAYLIST
+            id.startsWith(PLAYLIST_PREFIX) -> return playlistItems(id.removePrefix(PLAYLIST_PREFIX))
+            id.startsWith(PLAY_ALL_PREFIX) -> return playlistItems(id.removePrefix(PLAY_ALL_PREFIX))
+            id.startsWith(SHUFFLE_PREFIX) -> id.removePrefix(SHUFFLE_PREFIX).let { pid ->
+                // Added to a queue rather than set as one: the songs in Smart Shuffle order.
+                val items = playlistItems(pid)
+                return ShuffleOrders.smart(playlistTracks(pid)).map { items[it] }
+            }
             else -> emptyList<Track>() to null
         }
         return remember(tracks.map { it.toPlayableMediaItem(context) })
     }
+
+    private suspend fun playlistTracks(id: String): List<Track> {
+        val now = System.currentTimeMillis()
+        playlistCache[id]?.let { (at, tracks) -> if (now - at < PLAYLIST_CACHE_MS) return tracks }
+        val tracks = container.homeRepository.playlistTracks(id)
+        if (playlistCache.size >= 20) playlistCache.clear()
+        playlistCache[id] = now to tracks
+        return tracks
+    }
+
+    private suspend fun playlistItems(id: String): List<MediaItem> =
+        remember(playlistTracks(id).map { it.toPlayableMediaItem(PlayContext.PLAYLIST) })
 
     private suspend fun playVoice(query: String): List<MediaItem> {
         val (_, tracks) = container.homeRepository.voice(query)
@@ -479,6 +597,32 @@ class JellyDjPlaybackService : MediaLibraryService() {
             )
             .build()
 
+    /** A playlist tile: opens to Shuffle, Play in order and its songs, shown as a list. */
+    private fun playlistFolder(id: String, title: String, subtitle: String?, art: String?) =
+        MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                    .setArtworkUri(art?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
+                    .setExtras(Bundle().apply {
+                        putInt("android.media.browse.CONTENT_STYLE_PLAYABLE_HINT", STYLE_LIST)
+                    })
+                    .build()
+            )
+            .build()
+
+    /** A song inside a playlist; tapping it plays the playlist from there. */
+    private fun playlistTrackItem(playlistId: String, index: Int, track: Track): MediaItem =
+        track.toPlayableMediaItem(PlayContext.PLAYLIST).buildUpon()
+            .setMediaId(CarMediaIds.playlistTrack(playlistId, index))
+            .setUri(null as Uri?)
+            .build()
+
     private fun messageItem(text: String) = MediaItem.Builder()
         .setMediaId("message:${text.hashCode()}")
         .setMediaMetadata(MediaMetadata.Builder().setTitle(text).setIsBrowsable(false).setIsPlayable(false).build())
@@ -523,29 +667,81 @@ class JellyDjPlaybackService : MediaLibraryService() {
     private fun heartableId(): String? =
         player.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() && !isContainer(it) }
 
-    private fun favoriteLayout(): ImmutableList<CommandButton> {
-        val id = heartableId() ?: return ImmutableList.of()
-        val hearted = container.favoritesRepository.favorites.value[id] == true
-        return ImmutableList.of(
-            CommandButton.Builder()
+    /** The player's extra buttons: heart (for a track) and shuffle (whenever there's a queue). */
+    private fun playerLayout(): ImmutableList<CommandButton> {
+        val buttons = mutableListOf<CommandButton>()
+        heartableId()?.let { id ->
+            val hearted = container.favoritesRepository.favorites.value[id] == true
+            buttons += CommandButton.Builder()
                 .setDisplayName(if (hearted) "Remove from favourites" else "Add to favourites")
                 .setIconResId(if (hearted) R.drawable.ic_heart else R.drawable.ic_heart_outline)
                 .setSessionCommand(FAVORITE_COMMAND)
                 .build()
-        )
+        }
+        if (player.mediaItemCount > 0) {
+            val on = player.shuffleModeEnabled
+            buttons += CommandButton.Builder()
+                .setDisplayName(if (on) "Turn shuffle off" else "Turn shuffle on")
+                .setIconResId(if (on) R.drawable.ic_shuffle_on else R.drawable.ic_shuffle)
+                .setSessionCommand(SHUFFLE_COMMAND)
+                .build()
+        }
+        return ImmutableList.copyOf(buttons)
     }
 
     private fun observeFavorites() {
         val favorites = container.favoritesRepository
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                session?.setCustomLayout(favoriteLayout())
+                session?.setCustomLayout(playerLayout())
                 // Re-read from the server: it may have been hearted in another Jellyfin app.
                 heartableId()?.let { id -> scope.launch { favorites.refresh(id) } }
             }
         })
-        scope.launch { favorites.favorites.collect { session?.setCustomLayout(favoriteLayout()) } }
+        scope.launch { favorites.favorites.collect { session?.setCustomLayout(playerLayout()) } }
         heartableId()?.let { id -> scope.launch { favorites.refresh(id) } }
+    }
+
+    // ── Shuffle ─────────────────────────────────────────────────────────────
+
+    private fun observeShuffle() {
+        player.addListener(object : Player.Listener {
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                if (shuffleModeEnabled) shuffleFromCurrent() else pendingShuffleOrder = null
+                session?.setCustomLayout(playerLayout())
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) queueReplaced = true
+            }
+
+            // Runs after the batch of changes a new queue causes, so the timeline is final.
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (!queueReplaced) return
+                queueReplaced = false
+                val pending = pendingShuffleOrder
+                pendingShuffleOrder = null
+                if (!player.shuffleModeEnabled || player.mediaItemCount == 0) return
+                val count = player.mediaItemCount
+                val current = player.currentMediaItemIndex
+                if (pending != null && ShuffleOrders.isValid(pending, count) && pending[0] == current) {
+                    setShuffleOrder(pending)
+                } else if (player.currentTimeline.getFirstWindowIndex(true) != current) {
+                    shuffleFromCurrent()
+                }
+            }
+        })
+    }
+
+    /** A fresh random shuffle order that starts with the playing song. */
+    private fun shuffleFromCurrent() {
+        val count = player.mediaItemCount
+        if (count < 2) return
+        setShuffleOrder(ShuffleOrders.currentFirst(count, player.currentMediaItemIndex))
+    }
+
+    private fun setShuffleOrder(order: IntArray) {
+        player.setShuffleOrder(DefaultShuffleOrder(order, System.nanoTime()))
     }
 
     private fun observeQueueForResume() {
@@ -593,6 +789,9 @@ class JellyDjPlaybackService : MediaLibraryService() {
 
         const val FAVORITE_ACTION = "com.jellydj.mobile.TOGGLE_FAVORITE"
         private val FAVORITE_COMMAND = SessionCommand(FAVORITE_ACTION, Bundle.EMPTY)
+        const val SHUFFLE_ACTION = "com.jellydj.mobile.TOGGLE_SHUFFLE"
+        private val SHUFFLE_COMMAND = SessionCommand(SHUFFLE_ACTION, Bundle.EMPTY)
+        private const val PLAYLIST_CACHE_MS = 5 * 60_000L
 
         private const val STYLE_LIST = 1
         private const val STYLE_GRID = 2

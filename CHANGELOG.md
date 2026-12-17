@@ -15,6 +15,10 @@ Each entry is prefixed with a tier marker used to generate release notes:
 
 ## [Unreleased]
 
+### Added
+- `!!` **Shuffle playlists in Android Auto.** Opening a playlist in the car now shows *Shuffle* (Smart Shuffle, which spaces out songs by the same artist or album), *Play in order*, and its songs. Tapping a song plays the playlist from that song. The car's player, the notification and the lock screen also get a shuffle button next to the heart. It shows a dot when shuffle is on, and turning it off goes back to the playlist's order. Tapping a playlist in the car now opens it instead of playing it straight away.
+- `~~` Shuffle now always starts from the song that's playing, so it no longer skips songs. Before, turning shuffle on (in the car or in the app) could skip any song the random order had put ahead of the current one. New tests cover the shuffle orders and the car's playlist ids.
+
 ### Fixed
 - `~~` The sidebar version (bottom left) always said "v1.0.0" because it was hard-coded. Each build now takes it from `frontend/package.json`, so it always matches the release.
 
