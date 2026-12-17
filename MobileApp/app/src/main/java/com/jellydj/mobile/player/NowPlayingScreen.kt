@@ -189,6 +189,13 @@ fun NowPlayingScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                state.errorMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 val albumTitle = state.currentAlbumTitle
                 if (!albumTitle.isNullOrBlank()) {
                     Text(

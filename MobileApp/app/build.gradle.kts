@@ -11,8 +11,8 @@ android {
         applicationId = "com.jellydj.mobile"
         minSdk = 28
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.2.2"
         buildConfigField("String", "MOBILE_API_BASE_URL", "\"http://10.0.2.2:7879/\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

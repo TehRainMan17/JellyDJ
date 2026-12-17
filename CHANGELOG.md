@@ -19,6 +19,14 @@ _Nothing pending._
 
 ---
 
+## [1.6.4] — 2026-12-17
+
+### Fixed
+- `!!!` **Mobile app / Android Auto: songs never started, controls dead.** JellyDJ signed in to Jellyfin with one fixed device ID for every login. Jellyfin revokes a device's old token when that device signs in again, so each JellyDJ login (web or phone) silently killed the Jellyfin token stored with the user's other sessions. The stream proxy then picked the token of whichever session refreshed most recently, usually the phone, which held a dead one. Browsing worked, every song request got 401, and the player sat on "playing". Each login now gets its own Jellyfin device ID. The proxy tries the newest login's token first, and if Jellyfin rejects a token mid-stream it falls back to the user's other stored tokens. If none works it answers 403 "sign in again" instead of a 401 the app could only answer with a pointless refresh. Regression tests cover the token choice.
+- `!!` **Mobile app 0.2.2: playback errors are shown and recoverable.** When a track fails the mini player and Now Playing show why ("Jellyfin session expired — sign out and sign in again", "Can't reach the server", …). Play, next and previous re-prepare the player after an error. Before, they did nothing until the app was restarted.
+
+---
+
 ## [1.6.3] — 2026-12-16
 
 ### Fixed

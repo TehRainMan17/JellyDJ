@@ -95,10 +95,19 @@ def _check_rate_limit(request: Request) -> None:
 
 # ── Jellyfin header ───────────────────────────────────────────────────────────
 
-_EMBY_AUTH = (
-    'MediaBrowser Client="JellyDJ", Device="Server", '
-    'DeviceId="jellydj-server", Version="1.0.0"'
-)
+def _emby_auth_header() -> str:
+    """Jellyfin auth header with a fresh DeviceId for every login.
+
+    Jellyfin revokes a device's previous access token when the same
+    DeviceId signs in again.  A fixed DeviceId ("jellydj-server") meant
+    every JellyDJ login — web or phone — silently killed the Jellyfin token
+    stored with the user's other sessions, and the phone's streams then
+    failed with 401 while browsing still worked.
+    """
+    return (
+        'MediaBrowser Client="JellyDJ", Device="JellyDJ", '
+        f'DeviceId="jellydj-{secrets.token_hex(8)}", Version="1.0.0"'
+    )
 
 REFRESH_TOKEN_EXPIRE_DAYS = 30
 LONG_SESSION_EXPIRE_DAYS = 365
@@ -451,7 +460,7 @@ async def login(request: Request, body: LoginRequest, db: Session = Depends(get_
             resp = await client.post(
                 f"{base_url}/Users/AuthenticateByName",
                 json={"Username": body.username, "Pw": body.password},
-                headers={"X-Emby-Authorization": _EMBY_AUTH},
+                headers={"X-Emby-Authorization": _emby_auth_header()},
             )
     except httpx.RequestError as exc:
         log.error("Jellyfin login request failed: %s", exc)

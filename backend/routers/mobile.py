@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -135,16 +136,40 @@ def _jellyfin_connection(db: Session) -> str:
     return row.base_url.rstrip("/")
 
 
-def _active_jellyfin_user_token(user_id: str, db: Session) -> str:
-    now = datetime.now(timezone.utc)
+# Jellyfin tokens that Jellyfin has rejected (401) in this process, by hash.
+# A token stays stored with its JellyDJ session after Jellyfin revokes it
+# (the JellyDJ session deliberately outlives it), so remember which are dead
+# and stop handing them out.
+_dead_jellyfin_tokens: set[str] = set()
 
+
+def _token_key(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _mark_jellyfin_token_dead(token: str) -> None:
+    if len(_dead_jellyfin_tokens) > 5000:
+        _dead_jellyfin_tokens.clear()
+    _dead_jellyfin_tokens.add(_token_key(token))
+
+
+def _jellyfin_user_tokens(user_id: str, db: Session) -> list[str]:
+    """The user's stored Jellyfin tokens, best first, minus known-dead ones.
+
+    Newest LOGIN first: when logins shared one Jellyfin DeviceId, each login
+    revoked the previous token, so only the newest one works.  (Ordering by
+    last_used_at picked whichever session refreshed most recently — usually
+    the phone — even when its token was long dead; a fresh login, with
+    last_used_at NULL, sorted last and was never used.)
+    """
+    now = datetime.now(timezone.utc)
     rows = (
         db.query(RefreshToken)
         .filter(RefreshToken.user_id == user_id)
-        .order_by(RefreshToken.last_used_at.desc(), RefreshToken.created_at.desc())
+        .order_by(RefreshToken.created_at.desc(), RefreshToken.id.desc())
         .all()
     )
-
+    tokens: list[str] = []
     for row in rows:
         expires = row.expires_at
         if expires.tzinfo is None:
@@ -152,10 +177,18 @@ def _active_jellyfin_user_token(user_id: str, db: Session) -> str:
         if now > expires:
             continue
         try:
-            return decrypt(row.jellyfin_token)
+            token = decrypt(row.jellyfin_token)
         except Exception:
             continue
+        if token not in tokens and _token_key(token) not in _dead_jellyfin_tokens:
+            tokens.append(token)
+    return tokens
 
+
+def _active_jellyfin_user_token(user_id: str, db: Session) -> str:
+    tokens = _jellyfin_user_tokens(user_id, db)
+    if tokens:
+        return tokens[0]
     raise HTTPException(status_code=401, detail="No active Jellyfin session found. Please sign in again.")
 
 
@@ -286,6 +319,12 @@ def _upstream_stream_url(base_url: str, item_id: str, user_id: str, container: s
     )
 
 
+# Stream answer when no stored Jellyfin token works.  Not 401: that means "your
+# JellyDJ token expired" and makes the app refresh it, which can't help here.
+# The app reads 403 from a stream as "sign in again".
+JELLYFIN_SESSION_GONE = 403
+
+
 @router.get("/stream/{item_id}")
 async def stream_track(
     item_id: str,
@@ -294,19 +333,33 @@ async def stream_track(
     db: Session = Depends(get_db),
 ):
     base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
-
-    upstream_headers: dict[str, str] = {"X-Emby-Token": jellyfin_token}
-    if range_val := request.headers.get("range"):
-        upstream_headers["Range"] = range_val
-
-    container = await _item_container(base_url, jellyfin_token, user.user_id, item_id)
-    jellyfin_url = _upstream_stream_url(base_url, item_id, user.user_id, container)
+    tokens = _jellyfin_user_tokens(user.user_id, db)
+    if not tokens:
+        raise HTTPException(status_code=JELLYFIN_SESSION_GONE, detail="Jellyfin session expired. Please sign in again.")
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=10.0),
                                follow_redirects=True)
-    req = client.build_request("GET", jellyfin_url, headers=upstream_headers)
-    resp = await client.send(req, stream=True)
+    resp = None
+    # Try each stored Jellyfin token: one Jellyfin has revoked answers 401,
+    # and a working one may be stored with another of the user's sessions.
+    for jellyfin_token in tokens:
+        upstream_headers: dict[str, str] = {"X-Emby-Token": jellyfin_token}
+        if range_val := request.headers.get("range"):
+            upstream_headers["Range"] = range_val
+
+        container = await _item_container(base_url, jellyfin_token, user.user_id, item_id)
+        jellyfin_url = _upstream_stream_url(base_url, item_id, user.user_id, container)
+        req = client.build_request("GET", jellyfin_url, headers=upstream_headers)
+        resp = await client.send(req, stream=True)
+        if resp.status_code not in (401, 403):
+            break
+        await resp.aclose()
+        _mark_jellyfin_token_dead(jellyfin_token)
+        log.warning("Stream %s: Jellyfin rejected a stored token for user %s; trying the next",
+                    item_id, user.user_id[:8])
+    else:
+        await client.aclose()
+        raise HTTPException(status_code=JELLYFIN_SESSION_GONE, detail="Jellyfin session expired. Please sign in again.")
 
     forward: dict[str, str] = {}
     for h in ("content-type", "content-length", "content-range"):

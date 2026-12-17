@@ -9,7 +9,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
@@ -35,7 +37,9 @@ data class PlayerUiState(
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val queueSize: Int = 0,
-    val currentQueueIndex: Int = 0
+    val currentQueueIndex: Int = 0,
+    /** Why playback stopped, when it stopped on an error; null otherwise. */
+    val errorMessage: String? = null
 )
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
@@ -62,6 +66,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             controller?.let { syncState(it) }
         }
         override fun onRepeatModeChanged(repeatMode: Int) {
+            controller?.let { syncState(it) }
+        }
+        override fun onPlayerErrorChanged(error: PlaybackException?) {
             controller?.let { syncState(it) }
         }
     }
@@ -99,8 +106,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             shuffleEnabled = mc.shuffleModeEnabled,
             repeatMode = mc.repeatMode,
             queueSize = mc.mediaItemCount,
-            currentQueueIndex = mc.currentMediaItemIndex
+            currentQueueIndex = mc.currentMediaItemIndex,
+            errorMessage = mc.playerError?.let(::describePlaybackError)
         )
+    }
+
+    /**
+     * After an error the player sits in STATE_IDLE and ignores play/skip until
+     * it is prepared again — which made every control look dead.
+     */
+    private fun recoverIfFailed(mc: MediaController) {
+        if (mc.playbackState == Player.STATE_IDLE && mc.mediaItemCount > 0) mc.prepare()
     }
 
     /**
@@ -133,7 +149,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun togglePlayPause() {
         val mc = controller ?: return
-        if (mc.isPlaying) mc.pause() else mc.play()
+        if (mc.isPlaying) mc.pause() else { recoverIfFailed(mc); mc.play() }
     }
 
     fun next() {
@@ -154,6 +170,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         mc.seekToNextMediaItem()
+        recoverIfFailed(mc)
     }
 
     fun previous() {
@@ -176,6 +193,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _uiState.update { it.copy(positionMs = 0L) }
         }
         mc.seekToPreviousMediaItem()
+        recoverIfFailed(mc)
     }
 
     fun seekTo(ms: Long) = controller?.seekTo(ms)
@@ -213,6 +231,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (::controllerFuture.isInitialized) {
             MediaController.releaseFuture(controllerFuture)
         }
+    }
+}
+
+/** A short, user-facing reason for a playback failure. */
+internal fun describePlaybackError(error: PlaybackException): String {
+    var cause: Throwable? = error
+    while (cause != null) {
+        if (cause is HttpDataSource.InvalidResponseCodeException) {
+            return when (cause.responseCode) {
+                403 -> "Jellyfin session expired — sign out and sign in again to play music"
+                401 -> "Signed out — sign in again to play music"
+                404 -> "Track not found on the server"
+                else -> "Server error ${cause.responseCode} loading this track"
+            }
+        }
+        cause = cause.cause
+    }
+    return when (error.errorCode) {
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Can't reach the server"
+        else -> "Couldn't play this track"
     }
 }
 
