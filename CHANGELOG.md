@@ -15,7 +15,8 @@ Each entry is prefixed with a tier marker used to generate release notes:
 
 ## [Unreleased]
 
-_Nothing pending._
+### Fixed
+- `~~` The sidebar version (bottom left) always said "v1.0.0" because it was hard-coded. Each build now takes it from `frontend/package.json`, so it always matches the release.
 
 ---
 
