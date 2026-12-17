@@ -11,6 +11,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -38,14 +39,31 @@ data class PlayerUiState(
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val queueSize: Int = 0,
     val currentQueueIndex: Int = 0,
+    /** The playing item's media id, which is its [Track.id]; null when nothing is loaded. */
+    val currentMediaId: String? = null,
     /** Why playback stopped, when it stopped on an error; null otherwise. */
     val errorMessage: String? = null
+)
+
+/** One item of the play queue, as the queue list shows it. */
+data class QueueEntry(
+    /** Position in the player's item list: what [PlayerViewModel.skipToQueueItem] takes. */
+    val index: Int,
+    val mediaId: String,
+    val title: String,
+    val artist: String?,
+    val artworkUri: String?,
+    val durationMs: Long?
 )
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
+
+    /** The queue in the order it will play (shuffle order when shuffle is on). */
+    private val _queue = MutableStateFlow<List<QueueEntry>>(emptyList())
+    val queue: StateFlow<List<QueueEntry>> = _queue.asStateFlow()
 
     private var controller: MediaController? = null
     private lateinit var controllerFuture: ListenableFuture<MediaController>
@@ -63,7 +81,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             controller?.let { syncState(it) }
         }
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
-            controller?.let { syncState(it) }
+            controller?.let { syncState(it); syncQueue(it) }
+        }
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            controller?.let { syncState(it); syncQueue(it) }
         }
         override fun onRepeatModeChanged(repeatMode: Int) {
             controller?.let { syncState(it) }
@@ -87,6 +108,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 controller = mc
                 mc.addListener(playerListener)
                 syncState(mc)
+                syncQueue(mc)
                 if (mc.isPlaying) startPositionPolling()
             } catch (_: Exception) { }
         }, ContextCompat.getMainExecutor(ctx))
@@ -107,8 +129,36 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             repeatMode = mc.repeatMode,
             queueSize = mc.mediaItemCount,
             currentQueueIndex = mc.currentMediaItemIndex,
+            currentMediaId = mc.currentMediaItem?.mediaId,
             errorMessage = mc.playerError?.let(::describePlaybackError)
         )
+    }
+
+    private fun syncQueue(mc: MediaController) {
+        val timeline = mc.currentTimeline
+        if (timeline.isEmpty) {
+            _queue.value = emptyList()
+            return
+        }
+        val shuffle = mc.shuffleModeEnabled
+        val order = ArrayList<Int>(timeline.windowCount)
+        var i = timeline.getFirstWindowIndex(shuffle)
+        while (i != C.INDEX_UNSET && order.size < timeline.windowCount) {
+            order += i
+            i = timeline.getNextWindowIndex(i, Player.REPEAT_MODE_OFF, shuffle)
+        }
+        _queue.value = order.map { idx ->
+            val item = mc.getMediaItemAt(idx)
+            val meta = item.mediaMetadata
+            QueueEntry(
+                index = idx,
+                mediaId = item.mediaId,
+                title = meta.title?.toString() ?: "Unknown track",
+                artist = meta.artist?.toString(),
+                artworkUri = meta.artworkUri?.toString(),
+                durationMs = meta.durationMs
+            )
+        }
     }
 
     /**
@@ -164,6 +214,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         currentAlbumTitle = meta.albumTitle?.toString() ?: s.currentAlbumTitle,
                         currentArtworkUri = meta.artworkUri?.toString(),
                         currentQueueIndex = nextIndex,
+                        currentMediaId = mc.getMediaItemAt(nextIndex).mediaId,
                         positionMs = 0L
                     )
                 }
@@ -185,6 +236,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         currentAlbumTitle = meta.albumTitle?.toString() ?: s.currentAlbumTitle,
                         currentArtworkUri = meta.artworkUri?.toString(),
                         currentQueueIndex = prevIndex,
+                        currentMediaId = mc.getMediaItemAt(prevIndex).mediaId,
                         positionMs = 0L
                     )
                 }
@@ -197,6 +249,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekTo(ms: Long) = controller?.seekTo(ms)
+
+    /** Jump to an item already in the queue, keeping the rest of the queue as it is. */
+    fun skipToQueueItem(index: Int) {
+        val mc = controller ?: return
+        if (index !in 0 until mc.mediaItemCount) return
+        mc.seekToDefaultPosition(index)
+        recoverIfFailed(mc)
+        mc.play()
+    }
 
     fun toggleShuffle() {
         val mc = controller ?: return

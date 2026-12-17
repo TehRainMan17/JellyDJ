@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -65,8 +67,23 @@ fun NowPlayingScreen(
     onBack: () -> Unit
 ) {
     val state by playerViewModel.uiState.collectAsState()
+    val queue by playerViewModel.queue.collectAsState()
     val scope = rememberCoroutineScope()
     val swipeOffset = remember { Animatable(0f) }
+    var showQueue by remember { mutableStateOf(false) }
+
+    // What plays after this song, in play order (wrapping when the whole queue repeats).
+    val currentPos = queue.indexOfFirst { it.index == state.currentQueueIndex }
+    val upNext = when {
+        currentPos < 0 -> null
+        currentPos + 1 < queue.size -> queue[currentPos + 1]
+        state.repeatMode == Player.REPEAT_MODE_ALL && queue.size > 1 -> queue.first()
+        else -> null
+    }
+
+    if (showQueue) {
+        QueueSheet(playerViewModel = playerViewModel, onDismiss = { showQueue = false })
+    }
 
     Box(
         modifier = Modifier
@@ -114,7 +131,13 @@ fun NowPlayingScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.weight(1f))
-                Spacer(Modifier.size(48.dp))
+                IconButton(onClick = { showQueue = true }, enabled = queue.isNotEmpty()) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.QueueMusic,
+                        contentDescription = "Queue",
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
 
             Spacer(Modifier.height(4.dp))
@@ -122,7 +145,8 @@ fun NowPlayingScreen(
             // Artwork with swipe-to-skip gesture
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    // Full width when there is room; shrinks so the controls stay on small screens.
+                    .weight(1f, fill = false)
                     .aspectRatio(1f)
                     .pointerInput(Unit) {
                         var totalDrag = 0f
@@ -225,14 +249,61 @@ fun NowPlayingScreen(
                 onRepeatToggle = playerViewModel::toggleRepeat
             )
 
-            if (state.queueSize > 1) {
-                Text(
-                    text = "${state.currentQueueIndex + 1} / ${state.queueSize}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            if (queue.size > 1) {
+                UpNextRow(
+                    upNext = upNext,
+                    position = currentPos + 1,
+                    total = queue.size,
+                    onClick = { showQueue = true }
                 )
             }
         }
+    }
+}
+
+/** A tappable line showing the next song and the queue position; opens the queue. */
+@Composable
+private fun UpNextRow(
+    upNext: QueueEntry?,
+    position: Int,
+    total: Int,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            Icons.AutoMirrored.Filled.QueueMusic,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Up next",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = upNext?.let { e -> listOfNotNull(e.title, e.artist?.takeIf { it.isNotBlank() }).joinToString(" · ") }
+                    ?: "End of queue",
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "$position / $total",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

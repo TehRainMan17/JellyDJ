@@ -56,6 +56,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,6 +86,7 @@ import com.jellydj.mobile.library.YearLibraryDetailScreen
 import com.jellydj.mobile.player.MiniPlayer
 import com.jellydj.mobile.player.NowPlayingScreen
 import com.jellydj.mobile.player.PlayerViewModel
+import com.jellydj.mobile.player.LocalNowPlayingTrackId
 import com.jellydj.mobile.playlists.PlaylistDetailScreen
 import com.jellydj.mobile.playlists.PlaylistsScreen
 import com.jellydj.mobile.settings.SettingsScreen
@@ -353,6 +355,7 @@ private fun MainScreen(
                 }
             }
         ) { padding ->
+          CompositionLocalProvider(LocalNowPlayingTrackId provides playerState.currentMediaId) {
             NavHost(
                 navController = navController,
                 startDestination = "home",
@@ -530,6 +533,7 @@ private fun MainScreen(
                     )
                 }
             }
+          }
         }
     }
 }

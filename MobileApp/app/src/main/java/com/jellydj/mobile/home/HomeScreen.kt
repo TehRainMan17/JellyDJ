@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -74,6 +75,7 @@ import com.jellydj.mobile.core.model.LibraryAlbum
 import com.jellydj.mobile.core.model.Playlist
 import com.jellydj.mobile.core.model.Track
 import com.jellydj.mobile.player.AlbumArt
+import com.jellydj.mobile.player.LocalNowPlayingTrackId
 import com.jellydj.mobile.player.PlayerViewModel
 import com.jellydj.mobile.player.SmartShuffleEngine
 import kotlinx.coroutines.async
@@ -548,11 +550,14 @@ private fun PlaylistCard(playlist: Playlist, onClick: () -> Unit) {
 @Composable
 internal fun TrackListItem(track: Track, onPlay: () -> Unit) {
     var showInfo by remember { mutableStateOf(false) }
+    val isCurrent = LocalNowPlayingTrackId.current == track.id
     ListItem(
         headlineContent = {
             Text(
                 track.title,
                 maxLines = 1,
+                color = if (isCurrent) MaterialTheme.colorScheme.primary else Color.Unspecified,
+                fontWeight = if (isCurrent) FontWeight.SemiBold else null,
                 modifier = Modifier.clickable(onClick = onPlay)
             )
         },
@@ -569,7 +574,15 @@ internal fun TrackListItem(track: Track, onPlay: () -> Unit) {
         trailingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onPlay) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = "Play")
+                    if (isCurrent) {
+                        Icon(
+                            Icons.Default.GraphicEq,
+                            contentDescription = "Now playing",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Play")
+                    }
                 }
                 Box {
                     IconButton(onClick = { showInfo = true }) {

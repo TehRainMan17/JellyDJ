@@ -19,6 +19,17 @@ _Nothing pending._
 
 ---
 
+## [1.7.0] — 2026-12-17
+
+### Added
+- `!!` **Mobile app 0.3.0: see the song list of what's playing.** A queue button on Now Playing and in the mini player opens the full queue in the order it will play, Smart Shuffle and shuffle order included. Songs already played are dimmed, the current one is highlighted and scrolled into view, and tapping any song jumps to it without changing the rest of the queue. Now Playing also shows the next song under the controls; tapping it opens the queue.
+- `~~` **The playing song is marked in every track list** in the app (playlists, albums, artists, years, smart collections, search and home), so opening the playlist that's playing shows where you are in it.
+
+### Changed
+- On small screens the Now Playing artwork shrinks a little so the controls and the "Up next" row stay on screen.
+
+---
+
 ## [1.6.4] — 2026-12-17
 
 ### Fixed
