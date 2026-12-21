@@ -63,6 +63,23 @@ ARTIST_SHRINK           = 3.0     # pseudo-counts when estimating artist means
 ALBUM_SHRINK            = 3.0
 MIN_DISCOVERY_SECONDS   = 60      # skip intros/skits/interludes in discovery slots
 
+# Exposure fatigue: a track JellyDJ served recently is "worn" even if it wasn't
+# played, so tomorrow's mixes reach for something else.  Each distinct day the
+# track was served counts once (Your Mix rebuilds every 4 h and must not count
+# six times), weighted by exp(-age / EXPOSURE_FATIGUE_TAU_DAYS).
+EXPOSURE_FATIGUE_TAU_DAYS = 3.0
+EXPOSURE_FATIGUE_K        = 0.5   # multiplier = exp(-K * weighted days served)
+EXPOSURE_FATIGUE_LOOKBACK = 10    # days of exposure history considered
+# Loved tracks (hearted, or mean >= LOVED_MEAN) never drop below this, so
+# favourites still come round every few days instead of vanishing.
+EXPOSURE_FATIGUE_LOVED_FLOOR = 0.75
+LOVED_MEAN                   = 0.85
+# Artist rotation: an artist served more than the average served artist is
+# gently held back -- by at most ARTIST_ROTATION_FLOOR (a 25 % nudge).  Relative,
+# because absolute slot counts grow with how many mixes a user has.
+ARTIST_ROTATION_K         = 0.15
+ARTIST_ROTATION_FLOOR     = 0.75
+
 MODEL_CACHE_TTL_SECS    = 600
 
 _FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring|with)\s+.*$", re.IGNORECASE)
@@ -106,7 +123,8 @@ class TrackTaste:
     prior_mean: float = BASE_RATE_UNKNOWN
     alpha: float = 1.0
     beta: float = 1.0
-    fatigue: float = 1.0
+    fatigue: float = 1.0          # from recent plays
+    exposure_fatigue: float = 1.0 # from recently being served in a mix
     favorite: bool = False
     disliked: bool = False
     on_cooldown: bool = False
@@ -172,6 +190,8 @@ class TasteModel:
     related: dict[str, dict[str, float]]          # artist_key -> {artist_key: match}
     genre_affinity: dict[str, float]               # genre -> 0..1
     sessions: list[set[str]]                       # artist_keys co-played per session
+    # artist_key -> 0..1 multiplier; < 1 for artists heavily served lately.
+    artist_rotation: dict[str, float] = field(default_factory=dict)
     built_at: float = field(default_factory=time.time)
 
     # ── helpers ──
@@ -522,6 +542,8 @@ def build_model(db: Session, user_id: str, now: Optional[datetime] = None) -> Ta
     except Exception:
         pass
 
+    exposure_fatigue, artist_rotation = _exposure_fatigue(tracks, exposures, now)
+
     model = TasteModel(
         user_id=user_id,
         tracks=tracks,
@@ -529,9 +551,55 @@ def build_model(db: Session, user_id: str, now: Optional[datetime] = None) -> Ta
         related=dict(related),
         genre_affinity=genre_affinity,
         sessions=[s for s in session_artists.values() if len(s) >= 2],
+        artist_rotation=artist_rotation,
     )
     _finalise(model, artist_genres, excluded)
+    for iid, f in exposure_fatigue.items():
+        t = tracks[iid]
+        if t.favorite or t.mean >= LOVED_MEAN:
+            f = max(f, EXPOSURE_FATIGUE_LOVED_FLOOR)
+        t.exposure_fatigue = f
     return model
+
+
+def _exposure_fatigue(tracks: dict[str, TrackTaste], exposures: dict[str, list[datetime]],
+                      now: datetime) -> tuple[dict[str, float], dict[str, float]]:
+    """
+    Turn the MixExposure log into two "served lately" multipliers.
+
+    Returns (track_id -> multiplier, artist_key -> multiplier), both in (0, 1].
+    Only exposures from the last EXPOSURE_FATIGUE_LOOKBACK days count; each
+    distinct calendar day a track was served counts once, decayed by age.
+    A track served yesterday gets ~0.7, two days running ~0.5, a week ago ~0.95
+    (build_model then floors loved tracks at EXPOSURE_FATIGUE_LOVED_FLOOR).
+    The artist multiplier compares each artist's load with the mean load of
+    all served artists, so only over-served artists are held back.
+    """
+    track_mult: dict[str, float] = {}
+    artist_load: dict[str, float] = defaultdict(float)
+    cutoff = now - timedelta(days=EXPOSURE_FATIGUE_LOOKBACK)
+    for iid, times in exposures.items():
+        t = tracks.get(iid)
+        if t is None:
+            continue
+        days = {ts.date() for ts in times if cutoff <= ts <= now}
+        if not days:
+            continue
+        load = 0.0
+        for d in days:
+            age = max(0.0, (now.date() - d).days)
+            # Served earlier today counts as half a day old, so a rebuild later
+            # today still steers away from this morning's picks.
+            load += math.exp(-max(age, 0.5) / EXPOSURE_FATIGUE_TAU_DAYS)
+        track_mult[iid] = max(0.05, math.exp(-EXPOSURE_FATIGUE_K * load))
+        artist_load[t.artist_key] += load
+    artist_mult: dict[str, float] = {}
+    if artist_load:
+        avg = sum(artist_load.values()) / len(artist_load)
+        for k, v in artist_load.items():
+            excess = max(0.0, v / avg - 1.0) if avg > 0 else 0.0
+            artist_mult[k] = max(ARTIST_ROTATION_FLOOR, 1.0 / (1.0 + ARTIST_ROTATION_K * excess))
+    return track_mult, artist_mult
 
 
 def _finalise(model: TasteModel, artist_genres: dict[str, dict[str, float]], excluded: set) -> None:

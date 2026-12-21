@@ -813,3 +813,274 @@ def test_item_container_is_cached(monkeypatch):
     assert asyncio.run(rm._item_container("http://jf", "t", "u", "i1")) == "flac"
     assert asyncio.run(rm._item_container("http://jf", "t", "u", "i1")) == "flac"
     assert len(calls) == 1
+
+
+# ── Variety: exposure fatigue, artist rotation, daily caps (v1.9.0) ─────────
+#
+# Bug: Daily Mixes repeated 30-54 % of their tracks day to day and one artist
+# could take 8 of 50 slots.  Exposures were logged but never fed back into
+# selection, and the per-artist caps were 5/6/8 (cumulative across slots).
+
+from services.taste.model import (  # noqa: E402
+    ARTIST_ROTATION_FLOOR, EXPOSURE_FATIGUE_LOVED_FLOOR, _exposure_fatigue,
+)
+from services.taste.mixes import DAILY_ARTIST_CAP_THIN, build_daily_mix  # noqa: E402
+from services.taste.selection import utility  # noqa: E402
+
+
+def _expose(db, iid, days_ago, times=1, mix_key="daily_1"):
+    for k in range(times):
+        db.add(MixExposure(user_id=USER, jellyfin_item_id=iid, mix_key=mix_key, slot="familiar",
+                           exposed_at=NOW - timedelta(days=days_ago, minutes=k)))
+
+
+def test_exposure_fatigue_recent_serves_are_penalised(seeded):
+    # Unheard (not loved) tracks, so the loved floor doesn't apply.
+    _expose(seeded, "lor1", 1)                 # served yesterday
+    _expose(seeded, "lor2", 1); _expose(seeded, "lor2", 2)   # two days running
+    _expose(seeded, "lor3", 30)                # outside the lookback window
+    seeded.commit()
+    m = build_model(seeded, USER, now=NOW)
+    yesterday, twice = m.tracks["lor1"].exposure_fatigue, m.tracks["lor2"].exposure_fatigue
+    assert 0.5 < yesterday < 0.9
+    assert twice < yesterday
+    assert m.tracks["lor3"].exposure_fatigue == 1.0
+    assert m.tracks["lor0"].exposure_fatigue == 1.0     # never served
+
+
+def test_exposure_fatigue_counts_each_day_once():
+    """Your Mix rebuilds every 4 h: six serves in one day must equal one."""
+    t = TrackTasteFactory("x", "a")
+    now = datetime(2026, 12, 20, 18, 0)
+    one = _exposure_fatigue({"x": t}, {"x": [now - timedelta(days=1)]}, now)[0]["x"]
+    six = _exposure_fatigue({"x": t}, {"x": [now - timedelta(days=1, hours=h) for h in range(6)]},
+                            now)[0]["x"]
+    assert abs(one - six) < 1e-9
+
+
+def test_exposure_fatigue_ignores_future_and_unknown_tracks():
+    t = TrackTasteFactory("x", "a")
+    now = datetime(2026, 12, 20, 18, 0)
+    mult, rot = _exposure_fatigue({"x": t}, {"x": [now + timedelta(days=1)],
+                                             "gone": [now - timedelta(days=1)]}, now)
+    assert mult == {} and rot == {}
+
+
+def test_loved_tracks_keep_a_floor(seeded):
+    # jou0 is heavily played (high mean); serve it every day for a week.
+    for d in range(7):
+        _expose(seeded, "jou0", d + 0.2)
+    _play(seeded, "bos3", 1, fav=True)
+    for d in range(7):
+        _expose(seeded, "bos3", d + 0.2)
+    seeded.commit()
+    m = build_model(seeded, USER, now=NOW)
+    assert m.tracks["jou0"].exposure_fatigue >= EXPOSURE_FATIGUE_LOVED_FLOOR
+    assert m.tracks["bos3"].favorite
+    assert m.tracks["bos3"].exposure_fatigue >= EXPOSURE_FATIGUE_LOVED_FLOOR
+
+
+def test_artist_rotation_only_holds_back_over_served_artists():
+    now = datetime(2026, 12, 20, 18, 0)
+    tracks = {f"a{i}": TrackTasteFactory(f"a{i}", "hog") for i in range(10)}
+    tracks.update({f"b{i}": TrackTasteFactory(f"b{i}", f"small{i}") for i in range(10)})
+    exp = {iid: [now - timedelta(days=1)] for iid in tracks}
+    _, rot = _exposure_fatigue(tracks, exp, now)
+    assert rot["hog"] < 1.0
+    assert rot["hog"] >= ARTIST_ROTATION_FLOOR
+    assert all(rot[f"small{i}"] == 1.0 for i in range(10))
+
+
+def test_utility_applies_exposure_and_rotation_only_with_fatigue():
+    t = TrackTasteFactory("x", "a")
+    t.alpha, t.beta, t.exposure_fatigue = 50.0, 1.0, 0.5
+    rot = {"a": 0.8}
+    with_f = utility(t, random.Random(3), artist_rotation=rot)
+    without = utility(t, random.Random(3), use_fatigue=False, artist_rotation=rot)
+    assert abs(with_f - without * 0.5 * 0.8) < 1e-9
+
+
+def test_daily_mix_caps_each_artist(seeded):
+    m = build_model(seeded, USER)
+    from collections import Counter
+    for c_i, c in enumerate(build_clusters(m), start=1):
+        mix = build_daily_mix(m, c, c_i, random.Random(c_i), set(), size=50)
+        counts = Counter(p.track.artist_key for p in mix.items)
+        assert max(counts.values()) <= DAILY_ARTIST_CAP_THIN
+
+
+def test_consecutive_days_repeat_less_after_exposure(seeded):
+    """Same random seed, with vs without yesterday's exposures → fewer repeats."""
+    m0 = build_model(seeded, USER, now=NOW)
+    day1 = build_your_mix(m0, random.Random(7), set(), size=20)
+    no_exposure = build_your_mix(build_model(seeded, USER, now=NOW), random.Random(8), set(), size=20)
+    for p in day1.items:
+        _expose(seeded, p.track.item_id, 1, mix_key="your_mix")
+    seeded.commit()
+    with_exposure = build_your_mix(build_model(seeded, USER, now=NOW), random.Random(8), set(), size=20)
+    base_overlap = len(set(day1.item_ids) & set(no_exposure.item_ids))
+    new_overlap = len(set(day1.item_ids) & set(with_exposure.item_ids))
+    assert new_overlap <= base_overlap
+
+
+def TrackTasteFactory(iid, artist_key):
+    from services.taste.model import TrackTaste
+    return TrackTaste(item_id=iid, track_name=iid, artist=artist_key, artist_key=artist_key,
+                      album="al", album_key=f"{artist_key}::al", album_id=None,
+                      duration_s=200.0, date_added=None, year=None)
+
+
+# ── Search fallback: artist / album matches (v1.9.0) ────────────────────────
+# Jellyfin's song search matches titles only, so searching an artist name
+# ("Supremes") returned nothing in the app and the web player.
+
+from routers.mobile import _library_matches  # noqa: E402
+
+
+def test_library_matches_finds_artist_and_album_case_insensitive(seeded):
+    by_artist = _library_matches(seeded, "jOuRnEy", 50, set(), "http://x")
+    assert len(by_artist) == 10 and all(t.artist == "Journey" for t in by_artist)
+    assert by_artist[0].stream_url == f"http://x/api/mobile/stream/{by_artist[0].id}"
+    by_album = _library_matches(seeded, "Now Hits", 50, set(), "http://x")
+    assert {t.id for t in by_album} == {"va0", "va1", "va2", "va3"}
+
+
+def test_library_matches_respects_limit_and_exclude(seeded):
+    got = _library_matches(seeded, "Adele", 3, {"ade0", "ade1"}, "http://x")
+    assert len(got) == 3
+    assert not {"ade0", "ade1"} & {t.id for t in got}
+
+
+def test_library_matches_ignores_short_queries_and_escapes_wildcards(seeded):
+    assert _library_matches(seeded, "a", 50, set(), "http://x") == []
+    assert _library_matches(seeded, "%%", 50, set(), "http://x") == []
+    assert _library_matches(seeded, "__", 50, set(), "http://x") == []
+    assert _library_matches(seeded, "Adele", 0, set(), "http://x") == []
+
+
+def test_library_matches_skips_missing_tracks(seeded):
+    row = seeded.query(LibraryTrack).filter_by(jellyfin_item_id="lor0").one()
+    row.missing_since = NOW
+    seeded.commit()
+    assert "lor0" not in {t.id for t in _library_matches(seeded, "Lorde", 50, set(), "http://x")}
+
+
+# ── Taste profiles: more Daily Mixes, named by genre (v1.9.0) ───────────────
+# One Daily Mix per taste profile (up to MAX_DAILY), like Spotify.  Before,
+# there were at most 4 and titles came from raw tags ("Kpop Demon Hunters Mix",
+# "Funk / Soul / Rhythm & Blues / Pop / Disco Mix").
+
+from services.taste import clusters as clusters_mod  # noqa: E402
+from services.taste.clusters import (  # noqa: E402
+    Cluster, cluster_label, era_factor, genre_specificity, split_genre_tag,
+)
+from services.taste.mixes import MAX_DAILY, MixResult, dedupe_titles  # noqa: E402
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Funk / Soul / Rhythm & Blues / Pop", ["funk", "soul", "r&b", "pop"]),
+    ("Singer & Songwriter", ["singer songwriter"]),
+    ("pop, rock", ["pop", "rock"]),
+    ("Hip-Hop / Rap", ["hip hop", "rap"]),
+    ("R&B", ["r&b"]),
+    ("K-Pop", ["k pop"]),
+    ("", []),
+])
+def test_split_genre_tag(raw, expected):
+    assert split_genre_tag(raw) == expected
+
+
+def test_genre_specificity_rare_genres_count_more():
+    vecs = [{"pop": 1.0}] * 8 + [{"indie folk": 1.0}, {"indie folk": 1.0}]
+    spec = genre_specificity(vecs)
+    assert spec["indie folk"] == 1.0
+    assert 0 < spec["pop"] < spec["indie folk"]
+    assert genre_specificity([]) == {}
+
+
+def test_era_factor():
+    assert era_factor(1970, 1972) > 0.9
+    assert era_factor(1970, 2020) == pytest.approx(clusters_mod.ERA_MIN_FACTOR)
+    assert era_factor(None, 2020) == 1.0
+
+
+def test_cluster_label_uses_real_genres_only():
+    # A film/franchise tag isn't a genre → falls through to the real one.
+    label, genre, _ = cluster_label({"kpop demon hunters": 5.0, "pop": 4.0}, 2020)
+    assert (label, genre) == ("Pop", "pop")
+    # Nothing recognisable → no label (mix becomes "Daily Mix N").
+    assert cluster_label({"kpop demon hunters": 5.0}, 2020)[0] == ""
+    # Too mixed to name.
+    assert cluster_label({"pop": 1, "rock": 1, "jazz": 1, "country": 1, "folk": 1}, 2000)[0] == ""
+
+
+def test_cluster_label_classic_prefix_and_pretty_names():
+    assert cluster_label({"rock": 3.0}, 1972)[0] == "Classic Rock"
+    assert cluster_label({"rock": 3.0}, 2005)[0] == "Rock"
+    assert cluster_label({"rock": 3.0}, None)[0] == "Rock"
+    assert cluster_label({"indie folk": 3.0}, 1970)[0] == "Indie Folk"   # not prefixable
+    assert cluster_label({"r&b": 3.0}, 2010)[0] == "R&B"
+    assert cluster_label({"hip hop": 3.0}, 2010)[0] == "Hip-Hop"
+    assert cluster_label({"singer songwriter": 3.0}, 2010)[0] == "Singer-Songwriter"
+
+
+def _mr(title):
+    return MixResult("daily_x", "daily", title, "", "", [])
+
+
+def test_dedupe_titles_by_decade_then_number():
+    a, b = _mr("Pop Mix"), _mr("Pop Mix")
+    dedupe_titles([(a, Cluster([], era=2004)), (b, Cluster([], era=2023))])
+    assert (a.title, b.title) == ("2000s Pop Mix", "2020s Pop Mix")
+    c, d, e = _mr("Rock Mix"), _mr("Rock Mix"), _mr("Soul Mix")
+    dedupe_titles([(c, Cluster([], era=2004)), (d, Cluster([], era=2006)), (e, Cluster([]))])
+    assert (c.title, d.title, e.title) == ("Rock Mix", "Rock Mix 2", "Soul Mix")
+    f, g = _mr("Pop Mix"), _mr("Pop Mix")
+    dedupe_titles([(f, Cluster([], era=None)), (g, Cluster([], era=2020))])
+    assert (f.title, g.title) == ("Pop Mix", "Pop Mix 2")
+
+
+def test_daily_mixes_named_by_cluster_label(seeded):
+    m = build_model(seeded, USER)
+    mixes = [x for x in build_all(m, rng=random.Random(3), keys={"daily"})]
+    assert mixes
+    titles = [x.title for x in mixes]
+    assert len(titles) == len(set(titles))
+    assert all(t.endswith("Mix") or t[-1].isdigit() for t in titles)
+    assert any(t in ("Rock Mix", "Classic Rock Mix", "Pop Mix") for t in titles)
+
+
+def test_build_clusters_caps_count(seeded, monkeypatch):
+    monkeypatch.setattr(clusters_mod, "MERGE_FLOOR", 0.99)    # nothing merges
+    monkeypatch.setattr(clusters_mod, "MIN_WEIGHT_SHARE", 0.0)
+    m = build_model(seeded, USER)
+    assert len(clusters_mod.build_clusters(m, max_clusters=2)) <= 2
+
+
+def test_single_profile_gets_every_favourite_artist(seeded, monkeypatch):
+    monkeypatch.setattr(clusters_mod, "MERGE_FLOOR", -1.0)    # everything merges
+    m = build_model(seeded, USER)
+    cl = clusters_mod.build_clusters(m)
+    assert len(cl) == 1
+    assert {a.key for a in m.top_artists(clusters_mod.MAX_ARTISTS)} <= cl[0].keys
+
+
+def test_order_covers_all_daily_slots(seeded):
+    m = build_model(seeded, USER)
+    mixes = build_all(m, rng=random.Random(1))
+    pos = {x.key: x.position for x in mixes}
+    dailies = [k for k in pos if k.startswith("daily_")]
+    assert all(pos["your_mix"] < pos[k] < pos.get("discover_weekly", 99) for k in dailies)
+    assert MAX_DAILY >= 6
+
+
+def test_voice_matches_daily_mix_by_exact_name_before_artists(seeded):
+    from routers.mobile_home import resolve_voice
+    seeded.add(SmartMix(user_id=USER, mix_key="daily_6", kind="daily", title="Journey Mix",
+                        item_ids='["ade0", "ade1"]', position=6))
+    seeded.commit()
+    # The mix's exact name wins over an artist of the same name ("play classic
+    # rock mix" / "play classic rock"; real titles are genres, not artists).
+    title, ids = resolve_voice(seeded, USER, "journey mix")
+    assert (title, ids) == ("Journey Mix", ["ade0", "ade1"])
+    assert resolve_voice(seeded, USER, "daily mix 6")[1] == ["ade0", "ade1"]

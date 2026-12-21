@@ -18,6 +18,11 @@
  *   /admin/users              → user management and default playlist configuration (admin only)
  *   /admin/playlist-backups   → playlist backup and restore (admin only)
  *   /import                   → import playlists from Spotify / Tidal / YouTube Music
+ *   /listen                   → web player home (mixes, albums, playlists, search)
+ *   /listen/:kind/:id         → track list for a mix / album / playlist
+ *
+ * <PlayerProvider> wraps the signed-in layout so music keeps playing while you
+ * move between pages; it unmounts (and stops) on sign-out.
  */
 
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
@@ -39,6 +44,9 @@ import ImportSetup from './pages/ImportSetup.jsx'
 import { useAuth } from './contexts/AuthContext.jsx'
 import { _wireAuth } from './lib/api.js'
 import Mixes from './pages/Mixes.jsx'
+import Listen from './pages/Listen.jsx'
+import ListenDetail from './pages/ListenDetail.jsx'
+import { PlayerProvider } from './contexts/PlayerContext.jsx'
 
 // ── Wire api.js to auth context ───────────────────────────────────────────────
 function ApiWire() {
@@ -89,7 +97,9 @@ export default function App() {
           path="/"
           element={
             <RequireAuth>
-              <Layout />
+              <PlayerProvider>
+                <Layout />
+              </PlayerProvider>
             </RequireAuth>
           }
         >
@@ -97,6 +107,8 @@ export default function App() {
           <Route path="dashboard"   element={<Dashboard />} />
           <Route path="playlists"   element={<Playlists />} />
           <Route path="mixes"       element={<Mixes />} />
+          <Route path="listen"      element={<Listen />} />
+          <Route path="listen/:kind/:id" element={<ListenDetail />} />
           <Route path="discovery"   element={<DiscoveryQueue />} />
           <Route path="insights"    element={<Insights />} />
           <Route path="exclusions"  element={<RequireAdmin><AlbumExclusions /></RequireAdmin>} />

@@ -15,11 +15,35 @@ Each entry is prefixed with a tier marker used to generate release notes:
 
 ## [Unreleased]
 
+_Nothing pending._
+
+---
+
+## [1.9.0] — 2026-12-20
+
 ### Added
+- `!!!` **Web player.** A new **Listen** page plays your music right in the browser, like the Android app. It has your Smart Mixes, Jump back in, Recently added, your playlists, top-artist radios and search. Open any mix, album or playlist to see its songs, or hit Play / Shuffle. The player bar stays at the bottom of every page with a heart, shuffle, repeat, a seek bar, volume and a queue (Play next, Add to queue, Start radio, remove, clear). Your keyboard's media keys and the space bar work. A reload picks up where you left off, paused. Web plays are reported to Jellyfin exactly like phone plays, so they count toward play counts and teach recommendations, skips included. Smart Mixes also get a ▶ button. Streaming uses a new short-lived *stream ticket* (`POST /api/mobile/stream-ticket`), because a browser's audio element can't send a login header. A ticket works only for the stream and artwork proxies and expires after 12 hours.
 - `!!` **Shuffle playlists in Android Auto.** Opening a playlist in the car now shows *Shuffle* (Smart Shuffle, which spaces out songs by the same artist or album), *Play in order*, and its songs. Tapping a song plays the playlist from that song. The car's player, the notification and the lock screen also get a shuffle button next to the heart. It shows a dot when shuffle is on, and turning it off goes back to the playlist's order. Tapping a playlist in the car now opens it instead of playing it straight away.
 - `~~` Shuffle now always starts from the song that's playing, so it no longer skips songs. Before, turning shuffle on (in the car or in the app) could skip any song the random order had put ahead of the current one. New tests cover the shuffle orders and the car's playlist ids.
 
+### Changed
+- `!!!` **One Daily Mix per taste: up to 8, named by genre.** Like Spotify, JellyDJ no longer treats your taste as one blob. It finds the separate sides of what you listen to and gives each its own Daily Mix, e.g. *Pop Mix*, *Rock Mix*, *Singer-Songwriter Mix*, *R&B Mix*, *Classic Hard Rock Mix*. Someone with two tastes gets two; someone with eight gets eight (was capped at 4). How it works:
+  - **What you play together counts most.** Artists group together when you play them in the same session, when they're similar artists, and when they share a *distinctive* genre. Sharing "pop" when half your artists are pop says little; sharing "indie folk" says a lot. Artists from very different eras are kept apart.
+  - **Names come from real genres only.** Junk tags no longer become titles (no more "Kpop Demon Hunters Mix" or "Funk / Soul / Rhythm & Blues / Pop / Disco Mix"). Clusters of older artists get "Classic …", and two clusters with the same genre are told apart by decade ("2000s Pop Mix" / "2020s Pop Mix") or a number.
+  - **Small groups and grab-bags don't get a mix.** Those artists still play in Your Mix. A listener with only one taste gets all their favourite artists in that one Daily Mix.
+  - **Small tastes rotate.** A taste with few familiar songs uses about a third of them per day and fills the rest with unheard songs by those artists and their neighbours, so it doesn't repeat half the mix daily.
+  - **Voice:** "play classic rock mix" (or just "play classic rock") plays that Daily Mix in Android Auto, ahead of artist matches. "Daily mix 7" works too.
+- `!!!` **Daily Mixes are much more varied.** Measured on a real household library, the same artists filled up to 8 of 50 slots and 23–54 % of the tracks repeated from the day before. Now:
+  - **No artist takes more than 3 songs** in a Daily Mix (4 only when a taste cluster is too small to fill 50).
+  - **Songs served recently are held back.** Each day a song was in a mix counts once, fading over about 3 days, so tomorrow's mixes reach for other songs. Favourites (hearted, or ones you clearly love) are only held back a little, so they still come round every few days instead of disappearing.
+  - **Artists who filled more slots than average lately are nudged back** (by at most 25 %), so the line-up rotates.
+  - **Familiar picks favour your most-loved songs**, so variety comes from rotating through favourites rather than dropping to so-so tracks.
+  - **Clusters draw on your top 60 artists** (was 40), and a bit more of each mix comes from neighbouring artists.
+
+  In a 7-day simulation on that library, day-to-day repeats fell to about 12–22 % and distinct artists per week rose about 1.5×. Most of each person's top-40 favourites still showed up every week. Your Mix gets the same treatment. On Repeat is unchanged (it is *meant* to repeat).
+
 ### Fixed
+- `~~` Search in the app and the web player now finds songs by **artist or album name**, not just by song title. Jellyfin's song search only matches titles, so searching "Supremes" found nothing. Title matches still come first.
 - `~~` The sidebar version (bottom left) always said "v1.0.0" because it was hard-coded. Each build now takes it from `frontend/package.json`, so it always matches the release.
 
 ---

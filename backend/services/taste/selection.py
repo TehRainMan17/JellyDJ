@@ -35,10 +35,21 @@ class SelectionState:
 
 
 def utility(t: TrackTaste, rng: random.Random, *, use_fatigue: bool = True,
-            boost: Optional[Callable[[TrackTaste], float]] = None) -> float:
+            boost: Optional[Callable[[TrackTaste], float]] = None,
+            artist_rotation: Optional[dict[str, float]] = None) -> float:
+    """
+    Thompson sample × fatigue × optional boost.
+
+    With use_fatigue, both kinds of fatigue apply: recent *plays* (t.fatigue)
+    and recently being *served* in a mix (t.exposure_fatigue), which is what
+    keeps consecutive days' mixes from repeating.  artist_rotation (from
+    TasteModel) gently holds back artists that filled many recent slots.
+    """
     u = t.sample(rng)
     if use_fatigue:
-        u *= t.fatigue
+        u *= t.fatigue * t.exposure_fatigue
+        if artist_rotation:
+            u *= artist_rotation.get(t.artist_key, 1.0)
     if boost is not None:
         u *= boost(t)
     return u
@@ -55,15 +66,21 @@ def pick(
     album_cap: int = 3,
     use_fatigue: bool = True,
     boost: Optional[Callable[[TrackTaste], float]] = None,
+    artist_rotation: Optional[dict[str, float]] = None,
 ) -> list[Picked]:
-    """Choose up to n tracks from pool, honouring the shared caps."""
+    """Choose up to n tracks from pool, honouring the shared caps.
+
+    artist_cap / album_cap are totals for the whole mix (SelectionState is
+    shared by every slot), not per call.
+    """
     if n <= 0:
         return []
     scored = []
     for t in pool:
         if t.item_id in state.used:
             continue
-        u = utility(t, rng, use_fatigue=use_fatigue, boost=boost)
+        u = utility(t, rng, use_fatigue=use_fatigue, boost=boost,
+                    artist_rotation=artist_rotation)
         if t.item_id in state.batch_used:
             u *= state.batch_penalty
         scored.append((u, t))

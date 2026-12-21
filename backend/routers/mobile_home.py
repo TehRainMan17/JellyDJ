@@ -539,11 +539,20 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
         return _mix("your_mix")
 
     # "daily mix 2" → daily_2 (in-app titles may be genre names like "Soul Mix")
-    m_daily = re.match(r"^daily mix (\d)$", q)
+    m_daily = re.match(r"^daily mix (\d+)$", q)
     if m_daily:
         title, ids = _mix(f"daily_{m_daily.group(1)}")
         if ids:
             return title, ids
+    # A mix by its exact name, before artist matching: "classic rock mix" or
+    # "classic rock" → the Classic Rock Mix ("pop" must not become Iggy Pop radio).
+    for row in db.query(SmartMix).filter(SmartMix.user_id == user_id,
+                                          SmartMix.mix_key.like("daily_%")).all():
+        t = (row.title or "").lower()
+        if t and (q == t or f"{q} mix" == t):
+            ids = json.loads(row.item_ids or "[]")
+            if ids:
+                return row.title, ids
     for key, words in (("discover_weekly", "discover weekly"), ("on_repeat", "on repeat"),
                        ("rediscover", "rediscover"), ("new_arrivals", "new arrivals")):
         if q == words:

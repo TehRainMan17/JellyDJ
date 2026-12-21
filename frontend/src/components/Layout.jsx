@@ -4,15 +4,18 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, ListMusic, Telescope, Settings,
   Plug, BarChart2, Menu, X, ChevronRight, Ban, LogOut, UserCog,
-  DatabaseBackup, ArrowDownToLine, Sparkles,
+  DatabaseBackup, ArrowDownToLine, Sparkles, Headphones,
 } from 'lucide-react'
 import logoUrl from '/logo-64.png'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import UserAvatar from './UserAvatar.jsx'
+import PlayerBar from './player/PlayerBar.jsx'
+import QueuePanel from './player/QueuePanel.jsx'
 
 // Nav items — mark admin-only ones
 const NAV = [
   { to: '/dashboard',                icon: LayoutDashboard, label: 'Dashboard'                          },
+  { to: '/listen',                   icon: Headphones,       label: 'Listen'                             },
   { to: '/mixes',                    icon: Sparkles,         label: 'Smart Mixes'                        },
   { to: '/playlists',                icon: ListMusic,        label: 'Playlists'                          },
   { to: '/discovery',                icon: Telescope,        label: 'Discovery'                          },
@@ -26,7 +29,8 @@ const NAV = [
 ]
 
 const PAGE_LABELS = {
-  dashboard: 'Dashboard', playlists: 'Playlists',
+  dashboard: 'Dashboard', playlists: 'Playlists', listen: 'Listen', mixes: 'Smart Mixes',
+  mix: 'Mix', album: 'Album', playlist: 'Playlist',
   discovery: 'Discovery', insights: 'Insights',
   connections: 'Connections', settings: 'Settings', exclusions: 'Exclusions',
   import: 'Import', setup: 'Extension Setup',
@@ -130,6 +134,8 @@ function SidebarContent({ onClose }) {
 function Breadcrumb() {
   const { pathname } = useLocation()
   const seg = pathname.split('/').filter(Boolean)
+  // /listen/<kind>/<id>: the id is an opaque Jellyfin id — don't show it.
+  if (seg[0] === 'listen' && seg.length > 2) seg.length = 2
   return (
     <div className="flex items-center gap-1.5 text-sm overflow-hidden">
       <span style={{ fontFamily:'Syne', fontWeight:700, fontSize:14, color:'var(--text-muted)' }}>JellyDJ</span>
@@ -234,7 +240,11 @@ export default function Layout() {
             <Outlet />
           </div>
         </main>
+
+        {/* Web player — appears once something is queued */}
+        <PlayerBar />
       </div>
+      <QueuePanel />
     </div>
   )
 }

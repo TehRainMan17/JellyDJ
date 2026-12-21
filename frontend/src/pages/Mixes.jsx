@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
-import { Sparkles, RefreshCw, Loader2, Music2, ChevronDown, ChevronUp, Activity } from 'lucide-react'
+import { Sparkles, RefreshCw, Loader2, Music2, ChevronDown, ChevronUp, Activity, Play } from 'lucide-react'
 import { api } from '../lib/api.js'
 import { useAuth } from '../contexts/AuthContext.jsx'
+import { usePlayer } from '../contexts/PlayerContext.jsx'
 
 // Smart Mixes — Taste Engine v2.
 // Shows each person's auto-built mixes (Your Mix, Daily Mixes, Discover Weekly…)
@@ -45,6 +46,21 @@ const pct = v => (v == null ? null : `${Math.round(v * 100)}%`)
 function MixCard({ mix, userId }) {
   const [open, setOpen] = useState(false)
   const [tracks, setTracks] = useState(null)
+  const [starting, setStarting] = useState(false)
+  const player = usePlayer()
+  // Only your own mixes are playable here (an admin viewing someone else's
+  // mixes would otherwise skew that person's taste model with their plays).
+  const canPlay = !!player && !userId
+
+  const play = async e => {
+    e.stopPropagation()
+    setStarting(true)
+    try {
+      const t = await api.get(`/api/mobile/mixes/${encodeURIComponent(mix.key)}/tracks`)
+      player.playTracks(t, 0, `jellydj:mix:${mix.key}`)
+    } catch { /* surfaced by the player bar on stream errors */ }
+    setStarting(false)
+  }
 
   const toggle = async () => {
     const next = !open
@@ -70,6 +86,12 @@ function MixCard({ mix, userId }) {
             {mix.generated_at && <> · refreshed {new Date(mix.generated_at + 'Z').toLocaleString()}</>}
           </div>
         </div>
+        {canPlay && (
+          <button onClick={play} aria-label={`Play ${mix.title}`} title="Play"
+            style={{ width: 38, height: 38, borderRadius: '50%', border: 'none', background: 'var(--accent)', color: 'var(--bg)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}>
+            {starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />}
+          </button>
+        )}
         {open ? <ChevronUp size={18} style={{ color: 'var(--text-muted)' }} /> : <ChevronDown size={18} style={{ color: 'var(--text-muted)' }} />}
       </div>
       {open && (

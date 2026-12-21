@@ -110,6 +110,17 @@ def _explore(model: TasteModel, max_artist_pos: float = 2.0):
     return out
 
 
+def _liked_boost(t: TrackTaste) -> float:
+    """
+    For familiar slots: sharpen preference so fatigue rotates *among* the
+    favourites instead of dropping to so-so tracks.  Heavy listeners have
+    hundreds of heard tracks with mean > 0.9; without this, a small fatigue
+    penalty on a 0.98 track let a fresh 0.75 track win.  (0.98³ ≈ 0.94,
+    0.75³ ≈ 0.42.)
+    """
+    return t.mean ** 3
+
+
 def _prior_boost(t: TrackTaste) -> float:
     """For unheard pools: lean harder on the prior so weak matches lose."""
     return t.prior_mean ** 1.5
@@ -120,11 +131,14 @@ def _prior_boost(t: TrackTaste) -> float:
 def build_your_mix(model: TasteModel, rng: random.Random, batch_used: set[str],
                    size: int = 50) -> MixResult:
     st = SelectionState(batch_used=batch_used)
+    rot = model.artist_rotation
     top_keys = {a.key for a in model.top_artists(25)}
-    familiar = pick(_familiar(model), round(size * 0.55), rng, st, "familiar", artist_cap=2)
-    redisc = pick(_rediscover(model), round(size * 0.15), rng, st, "rediscover", artist_cap=2)
+    familiar = pick(_familiar(model), round(size * 0.55), rng, st, "familiar", artist_cap=2,
+                    boost=_liked_boost, artist_rotation=rot)
+    redisc = pick(_rediscover(model), round(size * 0.15), rng, st, "rediscover", artist_cap=2,
+                  artist_rotation=rot)
     deep = pick(_deep_cuts(model, top_keys), round(size * 0.15), rng, st, "deep",
-                artist_cap=2, boost=_prior_boost)
+                artist_cap=2, boost=_prior_boost, artist_rotation=rot)
     explore = pick(_explore(model), round(size * 0.15), rng, st, "explore",
                    artist_cap=1, boost=_prior_boost)
     items = interleave([familiar, redisc, deep, explore])
@@ -135,31 +149,50 @@ def build_your_mix(model: TasteModel, rng: random.Random, batch_used: set[str],
                      space_artists(items))
 
 
+# Daily Mix artist caps (totals for the whole 50-track mix).  Kept low so a
+# mix spans 20+ artists; the old 5/6/8 caps let one artist take 8 slots.
+DAILY_ARTIST_CAP = 3
+DAILY_ARTIST_CAP_THIN = 4      # only if the cluster is too small to fill the mix
+FAMILIAR_ROTATION_DAYS = 3     # a profile's familiar songs rotate over ~this many days
+DAILY_MIN_FAMILIAR = 12        # …but every Daily Mix keeps at least this many
+
+
 def build_daily_mix(model: TasteModel, cluster: Cluster, index: int, rng: random.Random,
                     batch_used: set[str], size: int = 50) -> MixResult:
     st = SelectionState(batch_used=batch_used)
+    rot = model.artist_rotation
     keys = cluster.keys
-    near = set(neighbours(model, keys))
-    familiar = pick(_familiar(model, keys, min_mean=0.55), round(size * 0.55), rng, st,
-                    "familiar", artist_cap=5)
+    near = set(neighbours(model, keys, limit=40))
+    cap = DAILY_ARTIST_CAP
+    fam_pool = _familiar(model, keys, min_mean=0.55)
+    # Small taste profiles have few familiar songs; using 27 of 60 every day
+    # repeated half the mix daily.  Use at most ~1/FAMILIAR_ROTATION_DAYS of
+    # the pool per day and give the spare slots to deep cuts and neighbours.
+    n_fam = min(round(size * 0.55), max(DAILY_MIN_FAMILIAR, len(fam_pool) // FAMILIAR_ROTATION_DAYS))
+    spare = round(size * 0.55) - n_fam
+    familiar = pick(fam_pool, n_fam, rng, st,
+                    "familiar", artist_cap=cap, boost=_liked_boost, artist_rotation=rot)
     redisc = pick(_rediscover(model, keys, days=45), round(size * 0.10), rng, st,
-                  "rediscover", artist_cap=5)
-    deep = pick(_deep_cuts(model, keys), round(size * 0.20), rng, st, "deep",
-                artist_cap=6, boost=_prior_boost)
+                  "rediscover", artist_cap=cap, artist_rotation=rot)
+    deep = pick(_deep_cuts(model, keys), round(size * 0.20) + spare // 2, rng, st, "deep",
+                artist_cap=cap, boost=_prior_boost, artist_rotation=rot)
     near_pool = [t for t in model.selectable() if t.artist_key in near
                  and (t.is_heard or is_discoverable(t))]
-    nb = pick(near_pool, round(size * 0.15), rng, st, "explore", artist_cap=2,
-              boost=_prior_boost)
+    nb = pick(near_pool, round(size * 0.15) + spare - spare // 2, rng, st, "explore",
+              artist_cap=2, boost=_prior_boost, artist_rotation=rot)
     items = interleave([familiar, redisc, deep, nb])
     pool_keys = keys | near
-    if len(items) < size:
-        extra = pick([t for t in model.selectable() if t.artist_key in pool_keys
-                      and (t.is_heard or is_discoverable(t))],
-                     size - len(items), rng, st, "familiar", artist_cap=8)
-        items += extra
+    fill_pool = [t for t in model.selectable() if t.artist_key in pool_keys
+                 and (t.is_heard or is_discoverable(t))]
+    # Top up: first within the normal cap, then (small clusters only) one more each.
+    for fill_cap in (cap, DAILY_ARTIST_CAP_THIN):
+        if len(items) >= size:
+            break
+        items += pick(fill_pool, size - len(items), rng, st, "familiar",
+                      artist_cap=fill_cap, artist_rotation=rot,
+                      boost=lambda t: _liked_boost(t) if t.is_heard else _prior_boost(t))
     names = [a.name for a in cluster.artists[:3]]
-    title = (f"{cluster.genre.title()} Mix"
-             if cluster.genre and cluster.genre_share >= 0.30 else f"Daily Mix {index}")
+    title = f"{cluster.label} Mix" if cluster.label else f"Daily Mix {index}"
     subtitle = ", ".join(names) + (" and more" if len(cluster.artists) > 3 else "")
     return MixResult(f"daily_{index}", "daily", title, subtitle,
                      f"Built around {subtitle}.", space_artists(items), position=index)
@@ -267,8 +300,35 @@ def _top_up(items: list[Picked], model: TasteModel, rng: random.Random,
 
 # ── Batch generation, persistence, exposure ─────────────────────────────────
 
+# One Daily Mix per taste profile (see clusters.py), like Spotify: a listener
+# with Pop, Classic Rock and Indie Folk sides gets three.  Capped so the home
+# screen stays manageable; clusters under 4 % of listening don't get one.
+MAX_DAILY = 8
+
+
+def dedupe_titles(dailies: list[tuple[MixResult, Cluster]]) -> None:
+    """
+    Make Daily Mix titles unique, in place.  Two "Pop Mix" clusters from
+    different decades become "2000s Pop Mix" / "2020s Pop Mix"; otherwise the
+    second becomes "Pop Mix 2".  (The subtitle always lists the artists.)
+    """
+    by_title: dict[str, list[tuple[MixResult, Cluster]]] = {}
+    for m, c in dailies:
+        by_title.setdefault(m.title, []).append((m, c))
+    for title, group in by_title.items():
+        if len(group) < 2:
+            continue
+        decades = [(c.era // 10) * 10 if c.era else None for _, c in group]
+        if None not in decades and len(set(decades)) == len(decades):
+            for (m, _), d in zip(group, decades):
+                m.title = f"{d}s {title}"
+        else:
+            for n, (m, _) in enumerate(group[1:], start=2):
+                m.title = f"{title} {n}"
+
+
 def build_all(model: TasteModel, rng: Optional[random.Random] = None,
-              keys: Optional[set[str]] = None, max_daily: int = 4) -> list[MixResult]:
+              keys: Optional[set[str]] = None, max_daily: int = MAX_DAILY) -> list[MixResult]:
     """Build every mix (or only `keys`) for one user, de-overlapping across mixes."""
     rng = rng or random.Random()
     batch_used: set[str] = set()
@@ -284,9 +344,13 @@ def build_all(model: TasteModel, rng: Optional[random.Random] = None,
     if want("your_mix"):
         add(build_your_mix(model, rng, batch_used))
     if any(want(f"daily_{i}") for i in range(1, max_daily + 1)):
+        dailies = []
         for i, c in enumerate(build_clusters(model, max_clusters=max_daily), start=1):
             if want(f"daily_{i}"):
-                add(build_daily_mix(model, c, i, rng, batch_used))
+                m = build_daily_mix(model, c, i, rng, batch_used)
+                dailies.append((m, c))
+                add(m)
+        dedupe_titles(dailies)
     if want("on_repeat"):
         add(build_on_repeat(model, rng, batch_used))
     if want("discover_weekly"):
@@ -298,8 +362,8 @@ def build_all(model: TasteModel, rng: Optional[random.Random] = None,
     if want("library_hits") or (keys is None and len(model.heard()) < COLD_START_HEARD):
         add(build_library_hits(model, rng, batch_used))
 
-    order = ["your_mix", "daily_1", "daily_2", "daily_3", "daily_4", "discover_weekly",
-             "on_repeat", "new_arrivals", "rediscover", "library_hits"]
+    order = (["your_mix"] + [f"daily_{i}" for i in range(1, MAX_DAILY + 1)]
+             + ["discover_weekly", "on_repeat", "new_arrivals", "rediscover", "library_hits"])
     for m in out:
         m.position = order.index(m.key) if m.key in order else 99
     # Empty/thin mixes are returned too: they're saved (so their refresh clock

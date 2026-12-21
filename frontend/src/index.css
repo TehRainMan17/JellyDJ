@@ -251,3 +251,23 @@ input[type=range]::-moz-range-thumb { width:16px; height:16px; border-radius:50%
 
 /* Mobile */
 @media (max-width:1023px) { .card { padding:1rem; } }
+
+/* ── Web player range sliders (seek + volume) ───────────────────────────────
+   Set --pct on the element to colour the filled part. */
+.jdj-range {
+  -webkit-appearance: none; appearance: none; height: 4px; border-radius: 999px; cursor: pointer;
+  background: linear-gradient(to right, var(--accent) var(--pct, 0%), var(--border-mid) var(--pct, 0%));
+}
+.jdj-range:disabled { cursor: default; opacity: 0.5; }
+.jdj-range::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--text-primary); border: none; opacity: 0; transition: opacity 0.15s;
+}
+.jdj-range:hover::-webkit-slider-thumb, .jdj-range:focus-visible::-webkit-slider-thumb { opacity: 1; }
+.jdj-range::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--text-primary); border: none; }
+.jdj-range::-moz-range-track { background: transparent; }
+
+/* Play button that appears over a card's artwork on hover */
+.jdj-card-play { opacity: 0; transform: translateY(6px); transition: all 0.18s ease; }
+.group:hover .jdj-card-play, .jdj-card-play:focus-visible { opacity: 1; transform: none; }
+@media (hover: none) { .jdj-card-play { opacity: 1; transform: none; } }

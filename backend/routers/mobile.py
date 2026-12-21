@@ -1,26 +1,109 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError
 from pydantic import BaseModel
 from sqlalchemy import Float, cast, desc, func
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 
-from auth import UserContext, get_current_user
+from auth import UserContext, decode_access_token, get_current_user
 from crypto import decrypt
 from database import get_db
 from models import AlbumCatalogEntry, ArtistEnrichment, ArtistProfile, CatalogVersion, ConnectionSettings, GenreProfile, LibraryTrack, RefreshToken, TrackScore
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/mobile", tags=["mobile"])
+
+
+# ── Stream tickets (web player) ──────────────────────────────────────────────
+#
+# A browser <audio> / <img> element can't send an Authorization header, so the
+# web player asks for a short-lived *stream ticket* and appends it as ?t=...
+# to /stream and /image URLs.  A ticket is "<user_id>.<expiry>.<hmac>": it
+# names one user, expires after STREAM_TICKET_TTL_SECS, and is accepted ONLY
+# by the stream and image proxies (never by any other endpoint), so a ticket
+# that leaks into a log can at worst play that user's music until it expires.
+
+STREAM_TICKET_TTL_SECS = 12 * 3600
+_optional_bearer = HTTPBearer(auto_error=False)
+
+
+def _ticket_secret() -> bytes:
+    from auth import _secret_key
+    return ("stream-ticket:" + _secret_key()).encode()
+
+
+def _ticket_sig(user_id: str, exp: int) -> str:
+    return hmac.new(_ticket_secret(), f"{user_id}.{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def make_stream_ticket(user_id: str, now: Optional[float] = None) -> tuple[str, int]:
+    """Return (ticket, expiry unix time) for one user."""
+    exp = int((now if now is not None else time.time()) + STREAM_TICKET_TTL_SECS)
+    return f"{user_id}.{exp}.{_ticket_sig(user_id, exp)}", exp
+
+
+def verify_stream_ticket(ticket: str, now: Optional[float] = None) -> Optional[str]:
+    """The ticket's user_id if it is genuine and unexpired, else None."""
+    try:
+        user_id, exp_s, sig = (ticket or "").rsplit(".", 2)
+        exp = int(exp_s)
+    except ValueError:
+        return None
+    if not user_id or not hmac.compare_digest(sig, _ticket_sig(user_id, exp)):
+        return None
+    if exp < (now if now is not None else time.time()):
+        return None
+    return user_id
+
+
+def get_stream_user(
+    t: Optional[str] = Query(default=None, description="Stream ticket (web player)"),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+) -> UserContext:
+    """
+    Auth for the stream/image proxies: a Bearer JWT (the Android app) or a
+    stream ticket in ?t= (the web player).  401 when neither is valid, so the
+    web player knows to fetch a fresh ticket.
+    """
+    if credentials is not None:
+        try:
+            payload = decode_access_token(credentials.credentials)
+            if payload.get("user_id") and payload.get("username"):
+                return UserContext(user_id=payload["user_id"], username=payload["username"],
+                                   is_admin=bool(payload.get("is_admin", False)))
+        except JWTError:
+            pass
+    if t:
+        user_id = verify_stream_ticket(t)
+        if user_id:
+            return UserContext(user_id=user_id, username="", is_admin=False)
+    raise HTTPException(status_code=401, detail="Invalid or expired access token",
+                        headers={"WWW-Authenticate": "Bearer"})
+
+
+class StreamTicket(BaseModel):
+    ticket: str
+    expires_at: int     # unix seconds
+
+
+@router.post("/stream-ticket", response_model=StreamTicket)
+def stream_ticket(user: UserContext = Depends(get_current_user)):
+    """Short-lived ticket the web player appends (?t=) to stream and artwork URLs."""
+    ticket, exp = make_stream_ticket(user.user_id)
+    return StreamTicket(ticket=ticket, expires_at=exp)
 
 
 class MobileTrack(BaseModel):
@@ -329,7 +412,7 @@ JELLYFIN_SESSION_GONE = 403
 async def stream_track(
     item_id: str,
     request: Request,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_stream_user),
     db: Session = Depends(get_db),
 ):
     base_url = _jellyfin_connection(db)
@@ -383,7 +466,7 @@ async def stream_track(
 @router.get("/image/{item_id}")
 async def proxy_image(
     item_id: str,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_stream_user),
     db: Session = Depends(get_db),
 ):
     base_url = _jellyfin_connection(db)
@@ -468,7 +551,53 @@ async def search_tracks(
 
     items = resp.json().get("Items", [])
     tracks = [_track_from_jellyfin(item, jellydj_base) for item in items]
+    # Jellyfin's song search matches titles only, so "Supremes" found nothing.
+    # Top up with songs whose artist or album matches, from the local index.
+    if len(tracks) < limit:
+        tracks += _library_matches(db, q, limit - len(tracks), {t.id for t in tracks}, jellydj_base)
     return MobileSearchResponse(tracks=tracks)
+
+
+def _library_matches(db: Session, q: str, limit: int, exclude: set[str],
+                     jellydj_base: str) -> list[MobileTrack]:
+    """
+    Library tracks whose artist, album artist or album name contains `q`
+    (case-insensitive), in album order.  Supplements Jellyfin's title-only
+    song search.  LIKE wildcards in `q` are escaped so they match literally.
+    """
+    term = q.strip()
+    if len(term) < 2 or limit <= 0:
+        return []
+    esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pat = f"%{esc.lower()}%"
+    rows = (
+        db.query(LibraryTrack.jellyfin_item_id, LibraryTrack.track_name, LibraryTrack.artist_name,
+                 LibraryTrack.album_name, LibraryTrack.duration_ticks, LibraryTrack.jellyfin_album_id)
+        .filter(LibraryTrack.missing_since.is_(None))
+        .filter(
+            func.lower(LibraryTrack.artist_name).like(pat, escape="\\")
+            | func.lower(LibraryTrack.album_artist).like(pat, escape="\\")
+            | func.lower(LibraryTrack.album_name).like(pat, escape="\\")
+        )
+        .order_by(LibraryTrack.artist_name, LibraryTrack.album_name,
+                  LibraryTrack.disc_number, LibraryTrack.track_number)
+        .limit(limit + len(exclude))
+        .all()
+    )
+    out: list[MobileTrack] = []
+    for r in rows:
+        if r.jellyfin_item_id in exclude:
+            continue
+        out.append(MobileTrack(
+            id=r.jellyfin_item_id, title=r.track_name or "Unknown Track",
+            artist=r.artist_name or "Unknown Artist", album=r.album_name or "",
+            duration_ms=int((r.duration_ticks or 0) / 10_000),
+            stream_url=_stream_url_for_item(jellydj_base, r.jellyfin_item_id),
+            image_url=_image_url_for_item(jellydj_base, r.jellyfin_album_id or r.jellyfin_item_id),
+        ))
+        if len(out) >= limit:
+            break
+    return out
 
 
 @router.get("/playlists", response_model=list[MobilePlaylist])

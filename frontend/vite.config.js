@@ -15,7 +15,9 @@ export default defineConfig({
     port: 3000,
     proxy: {
       '/api': {
-        target: 'http://backend:8000',
+        // Override for local development outside Docker, e.g.
+        //   JELLYDJ_API_TARGET=http://127.0.0.1:8000 npm run dev
+        target: process.env.JELLYDJ_API_TARGET || 'http://backend:8000',
         changeOrigin: true,
       }
     }
