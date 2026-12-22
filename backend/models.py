@@ -266,6 +266,9 @@ class LibraryTrack(Base):
     # v4: holiday tagging
     holiday_tag     = Column(String,  nullable=True)
     holiday_exclude = Column(Boolean, nullable=False, default=False)
+    # Holiday slug from the track's *Jellyfin* genres/tags only. holiday_tag above
+    # also guesses from titles and Last.fm; this one is safe to build playlists from.
+    jellyfin_holiday = Column(String, nullable=True, index=True)
     # v5: Jellyfin album container ID
     jellyfin_album_id = Column(String, nullable=True, index=True)
     # v6: Jellyfin artist item ID

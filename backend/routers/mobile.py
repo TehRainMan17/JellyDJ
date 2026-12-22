@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -21,6 +22,9 @@ from starlette.responses import Response, StreamingResponse
 from auth import UserContext, decode_access_token, get_current_user
 from crypto import decrypt
 from database import get_db
+from services import artwork_cache, jellyfin_http
+from services.jellyfin_http import db_call
+from services.ttl_cache import TTLCache
 from models import AlbumCatalogEntry, ArtistEnrichment, ArtistProfile, CatalogVersion, ConnectionSettings, GenreProfile, LibraryTrack, RefreshToken, TrackScore
 
 log = logging.getLogger(__name__)
@@ -275,6 +279,11 @@ def _active_jellyfin_user_token(user_id: str, db: Session) -> str:
     raise HTTPException(status_code=401, detail="No active Jellyfin session found. Please sign in again.")
 
 
+def _jellyfin_session(user_id: str, db: Session) -> tuple[str, str]:
+    """(base URL, the user's Jellyfin token); raises HTTPException if either is missing."""
+    return _jellyfin_connection(db), _active_jellyfin_user_token(user_id, db)
+
+
 def _try_jellyfin_connection(db: Session) -> Optional[str]:
     try:
         return _jellyfin_connection(db)
@@ -375,11 +384,10 @@ async def _item_container(base_url: str, token: str, user_id: str, item_id: str)
         return _container_cache[item_id]
     container = ""
     try:
-        async with httpx.AsyncClient(timeout=8.0) as c:
-            r = await c.get(f"{base_url}/Users/{user_id}/Items/{item_id}",
-                            headers={"X-Emby-Token": token})
-            if r.status_code == 200:
-                container = (r.json().get("Container") or "").lower()
+        r = await jellyfin_http.client().get(f"{base_url}/Users/{user_id}/Items/{item_id}",
+                                             headers={"X-Emby-Token": token}, timeout=8.0)
+        if r.status_code == 200:
+            container = (r.json().get("Container") or "").lower()
     except Exception:
         container = ""
     if container:
@@ -415,13 +423,14 @@ async def stream_track(
     user: UserContext = Depends(get_stream_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    tokens = _jellyfin_user_tokens(user.user_id, db)
+    base_url, tokens = await db_call(
+        db, lambda: (_jellyfin_connection(db), _jellyfin_user_tokens(user.user_id, db)))
     if not tokens:
         raise HTTPException(status_code=JELLYFIN_SESSION_GONE, detail="Jellyfin session expired. Please sign in again.")
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=10.0),
-                               follow_redirects=True)
+    client = jellyfin_http.client()
+    # The read timeout only runs while waiting for Jellyfin, not while paused.
+    timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
     resp = None
     # Try each stored Jellyfin token: one Jellyfin has revoked answers 401,
     # and a working one may be stored with another of the user's sessions.
@@ -432,8 +441,12 @@ async def stream_track(
 
         container = await _item_container(base_url, jellyfin_token, user.user_id, item_id)
         jellyfin_url = _upstream_stream_url(base_url, item_id, user.user_id, container)
-        req = client.build_request("GET", jellyfin_url, headers=upstream_headers)
-        resp = await client.send(req, stream=True)
+        req = client.build_request("GET", jellyfin_url, headers=upstream_headers, timeout=timeout)
+        try:
+            resp = await client.send(req, stream=True, follow_redirects=True)
+        except httpx.HTTPError as exc:
+            log.warning("Stream %s: can't reach Jellyfin (%s)", item_id, type(exc).__name__)
+            raise HTTPException(status_code=502, detail="Can't reach Jellyfin") from exc
         if resp.status_code not in (401, 403):
             break
         await resp.aclose()
@@ -441,7 +454,6 @@ async def stream_track(
         log.warning("Stream %s: Jellyfin rejected a stored token for user %s; trying the next",
                     item_id, user.user_id[:8])
     else:
-        await client.aclose()
         raise HTTPException(status_code=JELLYFIN_SESSION_GONE, detail="Jellyfin session expired. Please sign in again.")
 
     forward: dict[str, str] = {}
@@ -451,16 +463,32 @@ async def stream_track(
     if resp.headers.get("accept-ranges") or resp.status_code == 206:
         forward["accept-ranges"] = "bytes"
 
-    async def _cleanup() -> None:
-        await resp.aclose()
-        await client.aclose()
+    async def _body():
+        try:
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await resp.aclose()
 
     return StreamingResponse(
-        resp.aiter_bytes(chunk_size=65536),
+        _body(),
         status_code=resp.status_code,
         headers=forward,
-        background=BackgroundTask(_cleanup),
+        # Covers a listener who leaves before the body starts; closing twice is fine.
+        background=BackgroundTask(resp.aclose),
     )
+
+
+ITEM_ID_RE = re.compile(r"[0-9a-fA-F-]{32,36}")
+
+
+async def artwork_creds(db: Session) -> tuple[str, str]:
+    """Server credentials for the artwork cache (covers are the same for every user)."""
+    from services.jellyfin_client import get_jellyfin_creds
+    try:
+        return await db_call(db, get_jellyfin_creds, db)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Jellyfin not configured")
 
 
 @router.get("/image/{item_id}")
@@ -469,19 +497,16 @@ async def proxy_image(
     user: UserContext = Depends(get_stream_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
-
-    url = f"{base_url}/Items/{item_id}/Images/Primary?maxWidth=512&quality=80"
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(url, headers={"X-Emby-Token": jellyfin_token})
-
-    if resp.status_code != 200:
+    # The id goes into a Jellyfin URL; a decoded "?" or "/" must not reach it.
+    image = None
+    if ITEM_ID_RE.fullmatch(item_id):
+        image = await artwork_cache.get_artwork(f"Items/{item_id}", 512, lambda: artwork_creds(db))
+    if image is None:
         raise HTTPException(status_code=404, detail="Image not found")
 
     return Response(
-        content=resp.content,
-        media_type=resp.headers.get("content-type", "image/jpeg"),
+        content=image[0],
+        media_type=image[1],
         headers={"cache-control": "max-age=86400"},
     )
 
@@ -493,8 +518,7 @@ async def recent_tracks(
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
+    base_url, jellyfin_token = await db_call(db, _jellyfin_session, user.user_id, db)
     jellydj_base = _jellydj_base_url(request)
 
     params = {
@@ -507,12 +531,12 @@ async def recent_tracks(
         "Limit": str(limit),
     }
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
-            f"{base_url}/Users/{user.user_id}/Items",
-            headers={"X-Emby-Token": jellyfin_token},
-            params=params,
-        )
+    resp = await jellyfin_http.client().get(
+        f"{base_url}/Users/{user.user_id}/Items",
+        headers={"X-Emby-Token": jellyfin_token},
+        params=params,
+        timeout=20.0,
+    )
 
     _ensure_jellyfin_ok(resp, "load Jellyfin library")
 
@@ -528,8 +552,7 @@ async def search_tracks(
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
+    base_url, jellyfin_token = await db_call(db, _jellyfin_session, user.user_id, db)
     jellydj_base = _jellydj_base_url(request)
 
     params = {
@@ -540,12 +563,12 @@ async def search_tracks(
         "Limit": str(limit),
     }
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
-            f"{base_url}/Users/{user.user_id}/Items",
-            headers={"X-Emby-Token": jellyfin_token},
-            params=params,
-        )
+    resp = await jellyfin_http.client().get(
+        f"{base_url}/Users/{user.user_id}/Items",
+        headers={"X-Emby-Token": jellyfin_token},
+        params=params,
+        timeout=20.0,
+    )
 
     _ensure_jellyfin_ok(resp, "search Jellyfin library")
 
@@ -554,7 +577,8 @@ async def search_tracks(
     # Jellyfin's song search matches titles only, so "Supremes" found nothing.
     # Top up with songs whose artist or album matches, from the local index.
     if len(tracks) < limit:
-        tracks += _library_matches(db, q, limit - len(tracks), {t.id for t in tracks}, jellydj_base)
+        tracks += await db_call(db, _library_matches, db, q, limit - len(tracks),
+                                {t.id for t in tracks}, jellydj_base)
     return MobileSearchResponse(tracks=tracks)
 
 
@@ -600,14 +624,18 @@ def _library_matches(db: Session, q: str, limit: int, exclude: set[str],
     return out
 
 
+# Playlist lists and contents, per user (Jellyfin decides what each user may see).
+# Short, so an edit in Jellyfin shows up within a minute.
+playlist_cache = TTLCache(ttl=60)
+
+
 @router.get("/playlists", response_model=list[MobilePlaylist])
 async def playlists(
     request: Request,
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
+    base_url, jellyfin_token = await db_call(db, _jellyfin_session, user.user_id, db)
     jellydj_base = _jellydj_base_url(request)
 
     params = {
@@ -617,12 +645,12 @@ async def playlists(
         "SortOrder": "Ascending",
     }
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
-            f"{base_url}/Users/{user.user_id}/Items",
-            headers={"X-Emby-Token": jellyfin_token},
-            params=params,
-        )
+    resp = await jellyfin_http.client().get(
+        f"{base_url}/Users/{user.user_id}/Items",
+        headers={"X-Emby-Token": jellyfin_token},
+        params=params,
+        timeout=20.0,
+    )
 
     _ensure_jellyfin_ok(resp, "load playlists")
 
@@ -649,35 +677,33 @@ async def top_tracks(
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
+    base_url, jellyfin_token = await db_call(db, _jellyfin_session, user.user_id, db)
     jellydj_base = _jellydj_base_url(request)
 
-    scores = (
-        db.query(TrackScore)
+    top_ids = await db_call(db, lambda: [r[0] for r in (
+        db.query(TrackScore.jellyfin_item_id)
         .filter(TrackScore.user_id == user.user_id, TrackScore.play_count > 0)
         .order_by(TrackScore.play_count.desc())
         .limit(limit)
-        .all()
-    )
+    )])
 
-    if not scores:
+    if not top_ids:
         return []
 
-    item_ids = ",".join(s.jellyfin_item_id for s in scores)
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
-            f"{base_url}/Users/{user.user_id}/Items",
-            headers={"X-Emby-Token": jellyfin_token},
-            params={"Ids": item_ids, "Fields": "RunTimeTicks,Album,Artists"},
-        )
+    item_ids = ",".join(top_ids)
+    resp = await jellyfin_http.client().get(
+        f"{base_url}/Users/{user.user_id}/Items",
+        headers={"X-Emby-Token": jellyfin_token},
+        params={"Ids": item_ids, "Fields": "RunTimeTicks,Album,Artists"},
+        timeout=20.0,
+    )
 
     _ensure_jellyfin_ok(resp, "load top tracks")
 
     items_by_id = {str(i.get("Id")): i for i in resp.json().get("Items", [])}
     result = []
-    for score in scores:
-        item = items_by_id.get(score.jellyfin_item_id)
+    for item_id in top_ids:
+        item = items_by_id.get(item_id)
         if item:
             result.append(_track_from_jellyfin(item, jellydj_base))
     return result
@@ -690,20 +716,20 @@ async def playlist_tracks(
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    base_url = _jellyfin_connection(db)
-    jellyfin_token = _active_jellyfin_user_token(user.user_id, db)
+    base_url, jellyfin_token = await db_call(db, _jellyfin_session, user.user_id, db)
     jellydj_base = _jellydj_base_url(request)
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(
+    async def load() -> list[dict]:
+        resp = await jellyfin_http.client().get(
             f"{base_url}/Playlists/{playlist_id}/Items",
             headers={"X-Emby-Token": jellyfin_token},
             params={"UserId": user.user_id, "Fields": "RunTimeTicks,Album,Artists"},
+            timeout=20.0,
         )
+        _ensure_jellyfin_ok(resp, "load playlist tracks")
+        return resp.json().get("Items", [])
 
-    _ensure_jellyfin_ok(resp, "load playlist tracks")
-
-    items = resp.json().get("Items", [])
+    items = await playlist_cache.get(("tracks", user.user_id, playlist_id), load)
     return [_track_from_jellyfin(item, jellydj_base) for item in items]
 
 

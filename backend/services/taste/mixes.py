@@ -7,6 +7,8 @@ Smart Mixes — Spotify-style, auto-refreshing mixes built on the TasteModel.
   rediscover       "Rediscover"        daily      loved, not heard in 60+ days
   discover_weekly  "Discover Weekly"   Mondays    unheard tracks from your library
   new_arrivals     "New Arrivals"      daily      recently added, ranked for you
+  holiday_<slug>   "Christmas" etc.    daily      every song tagged for the holiday in
+                                                  Jellyfin, shuffled; only exists in season
 
 Radio (artist / track seeded) is built on demand and not persisted.
 
@@ -19,7 +21,7 @@ import json
 import logging
 import random
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -258,6 +260,79 @@ def build_library_hits(model: TasteModel, rng: random.Random, batch_used: set[st
                      "A starting point while JellyDJ learns your taste.", space_artists(items))
 
 
+# ── Holiday mixes ───────────────────────────────────────────────────────────
+
+HOLIDAY_PREFIX = "holiday_"
+
+
+def build_holiday_mix(model: TasteModel, slug: str, item_ids: list[str], rng: random.Random,
+                      position: int = -1) -> MixResult:
+    """
+    Every eligible song tagged for one holiday, freshly shuffled.  No size cap or
+    taste ranking: the tag decides what's in.  Songs this user disliked or that
+    are on cooldown stay out.  Negative positions list it first while in season.
+    """
+    from services.holiday import HOLIDAY_TITLES
+    tracks = [model.tracks[i] for i in item_ids if i in model.tracks]
+    items = [Picked(t, "holiday") for t in tracks if not t.disliked and not t.on_cooldown]
+    rng.shuffle(items)
+    title = HOLIDAY_TITLES[slug]
+    return MixResult(f"{HOLIDAY_PREFIX}{slug}", "holiday", title,
+                     f"Your {title} songs, shuffled daily",
+                     "Every song tagged for the holiday in Jellyfin.",
+                     space_artists(items), position=position)
+
+
+def build_holiday_mixes(db: Session, user_id: str, model: TasteModel, rng: random.Random,
+                        keys: Optional[set[str]] = None,
+                        today: Optional[date] = None) -> list[MixResult]:
+    """Build the in-season holiday mixes (or only those in `keys`) for one user."""
+    from models import LibraryTrack
+    from services.holiday import active_playlist_holidays
+    from services.playlist_utils import get_artist_cooled_down_ids, get_excluded_item_ids
+    active = active_playlist_holidays(db, today)
+    wanted = [s for s in active if keys is None or f"{HOLIDAY_PREFIX}{s}" in keys]
+    if not wanted:
+        return []
+    # Not model.excluded: that includes holiday_exclude, which can lag a day
+    # behind when a season opens.
+    blocked = set(get_excluded_item_ids(db)) | set(get_artist_cooled_down_ids(db, user_id))
+    out = []
+    for slug in wanted:
+        ids = [r[0] for r in db.query(LibraryTrack.jellyfin_item_id).filter(
+            LibraryTrack.jellyfin_holiday == slug,
+            LibraryTrack.missing_since.is_(None)).all() if r[0] not in blocked]
+        out.append(build_holiday_mix(model, slug, ids, rng,
+                                     position=active.index(slug) - len(active)))
+    return out
+
+
+def retire_holiday_mixes(db: Session, user_id: str, today: Optional[date] = None) -> None:
+    """
+    Hide holiday mixes that are out of season (or have no tagged songs left).
+    A row that was pushed to Jellyfin is emptied, not deleted, so the push step
+    still knows which playlist to remove; it deletes the row afterwards.
+    """
+    from models import SmartMix
+    from services.holiday import active_playlist_holidays
+    rows = db.query(SmartMix).filter_by(user_id=user_id, kind="holiday").all()
+    if not rows:
+        return
+    active = {f"{HOLIDAY_PREFIX}{s}" for s in active_playlist_holidays(db, today)}
+    for row in rows:
+        if row.mix_key in active:
+            continue
+        if row.jellyfin_playlist_id:
+            row.item_ids = row.cover_item_ids = "[]"
+        else:
+            db.delete(row)
+    db.commit()
+
+
+def _local_date(utc_naive: datetime) -> date:
+    return utc_naive.replace(tzinfo=timezone.utc).astimezone().date()
+
+
 COLD_START_HEARD = 25
 
 
@@ -376,6 +451,8 @@ MIN_ITEMS = 8
 
 def is_visible(kind: str, n_items: int) -> bool:
     """Thin mixes are stored (to keep their refresh clock) but not shown."""
+    if kind == "holiday":       # hand-tagged, so even a few songs are wanted
+        return n_items >= 1
     return n_items >= (5 if kind == "on_repeat" else MIN_ITEMS)
 
 
@@ -406,6 +483,13 @@ def due_keys(db: Session, user_id: str, now: Optional[datetime] = None) -> set[s
                           now - m.generated_at >= timedelta(hours=REFRESH_HOURS["daily"])
                           for m in dailies):
         due.add("daily")
+    # Holiday mixes reshuffle at local midnight rather than every 24 h.
+    from services.holiday import active_playlist_holidays
+    today = _local_date(now)
+    for slug in active_playlist_holidays(db, today):
+        m = existing.get(f"{HOLIDAY_PREFIX}{slug}")
+        if m is None or m.generated_at is None or _local_date(m.generated_at) != today:
+            due.add(f"{HOLIDAY_PREFIX}{slug}")
     return due
 
 
@@ -430,7 +514,9 @@ def save_mixes(db: Session, user_id: str, mixes: list[MixResult],
         row.cover_item_ids = json.dumps(m.cover_ids())
         row.position = m.position
         row.generated_at = now
-        for p in (m.items if visible else ()):
+        # Holiday mixes serve the whole tagged set every day; logging that would
+        # swamp the variety stats and the artist rotation of the other mixes.
+        for p in (m.items if visible and m.kind != "holiday" else ()):
             db.add(MixExposure(user_id=user_id, jellyfin_item_id=p.track.item_id,
                                mix_key=m.key, slot=p.slot, exposed_at=now))
     # If we regenerated the daily mixes and there are now fewer clusters,
@@ -445,12 +531,14 @@ def save_mixes(db: Session, user_id: str, mixes: list[MixResult],
 def refresh_user(db: Session, user_id: str, force: bool = False,
                  rng: Optional[random.Random] = None) -> list[str]:
     """Regenerate due (or all, with force) mixes for one user. Returns keys built."""
+    retire_holiday_mixes(db, user_id)
     keys = None if force else due_keys(db, user_id)
     if keys is not None and not keys:
         return []
     invalidate(user_id)
     model = get_model(db, user_id)
     mixes = build_all(model, rng=rng, keys=keys)
+    mixes += build_holiday_mixes(db, user_id, model, rng or random.Random(), keys=keys)
     kinds = {"daily"} if keys is None or "daily" in keys else set()
     save_mixes(db, user_id, mixes, replaced_kinds=kinds)
     return [m.key for m in mixes]

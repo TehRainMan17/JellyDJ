@@ -12,6 +12,9 @@ Business logic. Routers call into here. **Services never create DB sessions** â€
 | `events.py` | 28 | One-line event logger for the Dashboard activity feed. |
 | `external_playlist_fetcher.py` | 374 | Spotify embed scraper + Tidal/YouTube via yt-dlp. Returns normalized track lists. |
 | `genre_adjacency.py` | 247 | Hardcoded bidirectional genre graph + `norm_genre()`. Used by playlist_blocks, recommender, scoring_engine. |
+| `artwork_cache.py` | 210 | Disk cache for Jellyfin covers/avatars: week-long, size-capped, one fetch per image. |
+| `jellyfin_http.py` | 70 | Shared httpx client + `db_call()`: how async handlers use the DB without blocking the event loop. |
+| `ttl_cache.py` | 35 | Small in-memory TTL cache (playlist lists/contents). |
 | `holiday.py` | 290 | Seasonal track tagger + in-season check. Called by `library_scanner`. |
 | `indexer.py` | 1,361 | Per-user play history + taste profile builder. Flushes `playback_events` and calls `scoring_engine`. |
 | `library_dedup.py` | 341 | Fuzzy matching for imported playlists / recommendations. Public: `artist_in_library`, `album_in_library`, `tracks_in_library_for_album`. |

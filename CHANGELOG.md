@@ -19,6 +19,22 @@ _Nothing pending._
 
 ---
 
+## [1.10.0] — 2026-12-22
+
+### Added
+- `!!!` **Holiday mixes.** Songs with a holiday genre or tag in Jellyfin (e.g. `Christmas`) become a mix that reshuffles every day and only exists while the holiday is relevant: Christmas in December, Halloween in October, and so on for Hanukkah, Thanksgiving, Easter, Valentine's Day and New Year. It shows first in the app, Android Auto and the web player, is mirrored to Jellyfin as a playlist (e.g. *Christmas - Sam*), and is removed when the season ends. "Play Christmas music" works by voice.
+
+### Changed
+- `!!!` **Album covers are cached.** Covers, playlist art and profile pictures are fetched from Jellyfin once and then served from disk for a week (500 MB cap, `ARTWORK_CACHE_MB`). Pages load faster, Jellyfin does far less work, and at most 6 covers are fetched at a time so music streaming isn't starved. Playlist lists and contents are remembered for a minute.
+- `~~` The library scan now reads all of a song's Jellyfin genres and tags when looking for holidays, not just the first genre, so more tagged holiday songs are kept out of other playlists out of season.
+
+### Fixed
+- `!!!` **The web player no longer freezes JellyDJ.** Opening Listen asks for 100+ covers at once. Each request held a database connection while waiting for Jellyfin, and once all 15 were taken the whole server stopped, logins included. Requests now give the connection back before talking to Jellyfin, and slow work (database, building your mixes, playback webhooks) no longer runs on the thread that answers everyone.
+- `!!!` **A slow server no longer signs you out.** The web app treated any failed session refresh, even a timeout, as an expired login and threw the session away. It now signs you out only when the server says the session has ended, and otherwise retries.
+- `~~` Refreshing a Jellyfin playlist with several hundred songs no longer falls back to slowly deleting them one by one; removals are sent in batches of 100.
+
+---
+
 ## [1.9.0] — 2026-12-20
 
 ### Added

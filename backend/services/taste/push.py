@@ -4,7 +4,8 @@ Push Smart Mixes into Jellyfin as regular playlists so every client
 
 Only a small set is pushed (PUSH_KEYS): this exists so third-party clients get a
 couple of great playlists, not a wall of "Daily Mix N" entries. Every mix is
-still available in the JellyDJ app and Android Auto. A previously pushed mix that
+still available in the JellyDJ app and Android Auto. In-season holiday mixes are
+pushed too, and their playlist is removed when the season ends. A previously pushed mix that
 is no longer in PUSH_KEYS has its Jellyfin playlist removed.
 
 Jellyfin names are stable ("Daily Mix 1 - Ray") even when the in-app title
@@ -19,6 +20,8 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from services.holiday import HOLIDAY_TITLES, active_playlist_holidays
+
 log = logging.getLogger(__name__)
 
 # Mixes mirrored into Jellyfin for other clients (Symfonium, Finamp, web).
@@ -26,7 +29,7 @@ PUSH_KEYS = frozenset({"your_mix", "discover_weekly"})
 
 
 def should_push(mix_key: str) -> bool:
-    return mix_key in PUSH_KEYS
+    return mix_key in PUSH_KEYS or mix_key.startswith("holiday_")
 
 
 STABLE_LABELS = {
@@ -41,6 +44,9 @@ STABLE_LABELS = {
 def jellyfin_name(mix_key: str, username: str) -> str:
     if mix_key.startswith("daily_"):
         label = f"Daily Mix {mix_key.split('_', 1)[1]}"
+    elif mix_key.startswith("holiday_"):
+        slug = mix_key.split("_", 1)[1]
+        label = HOLIDAY_TITLES.get(slug, slug.title())
     else:
         label = STABLE_LABELS.get(mix_key, mix_key.replace("_", " ").title())
     return f"{label} - {username}"
@@ -86,7 +92,16 @@ async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) ->
     username = user.username if user else user_id
 
     written = 0
+    in_season = {f"holiday_{s}" for s in active_playlist_holidays(db)}
     for mix in db.query(SmartMix).filter_by(user_id=user_id).all():
+        if mix.kind == "holiday" and mix.mix_key not in in_season:
+            # Season over: remove the playlist, then the row. On failure keep
+            # the row so the next run tries again.
+            if not mix.jellyfin_playlist_id or await _delete_playlist(
+                    base_url, api_key, mix.jellyfin_playlist_id):
+                db.delete(mix)
+                db.commit()
+            continue
         if not should_push(mix.mix_key):
             if mix.jellyfin_playlist_id:
                 await _delete_playlist(base_url, api_key, mix.jellyfin_playlist_id)

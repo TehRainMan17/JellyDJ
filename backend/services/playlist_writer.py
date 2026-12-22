@@ -132,15 +132,21 @@ async def _clear_playlist(
             log.warning(f"  No entry IDs found. Item keys: {list(items[0].keys()) if items else []}")
             return False
 
-        # Delete in one request — comma-separated EntryIds query param
-        del_resp = await client.delete(
-            f"{base_url}/Playlists/{playlist_id}/Items",
-            headers=headers,
-            params={"EntryIds": ",".join(entry_ids)},
-        )
-        log.info(f"  DELETE playlist items: HTTP {del_resp.status_code} — {del_resp.text[:200]}")
-
-        if del_resp.status_code in (200, 204):
+        # Delete in batches of 100 — EntryIds is a comma-separated query param,
+        # and a few hundred IDs would exceed the server's URL length limit.
+        while entry_ids:
+            del_resp = await client.delete(
+                f"{base_url}/Playlists/{playlist_id}/Items",
+                headers=headers,
+                params={"EntryIds": ",".join(entry_ids[:100])},
+            )
+            log.info(f"  DELETE playlist items: HTTP {del_resp.status_code} — {del_resp.text[:200]}")
+            if del_resp.status_code not in (200, 204):
+                break
+            entry_ids = entry_ids[100:]
+            if entry_ids:
+                await asyncio.sleep(_WRITE_SLEEP_SECS)
+        if not entry_ids:
             return True
 
         # Strategy 2: delete items one at a time (fallback for strict Jellyfin versions)

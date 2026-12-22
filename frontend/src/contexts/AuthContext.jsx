@@ -1,4 +1,5 @@
-import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react'
+import { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { requestRefresh, singleFlight } from '../lib/api.js'
 
 const AuthContext = createContext(null)
 
@@ -30,7 +31,11 @@ export function AuthProvider({ children }) {
     const msUntilExpiry = payload.exp * 1000 - Date.now()
     const msUntilRefresh = msUntilExpiry - 2 * 60 * 1000 // 2 min before expiry
     if (msUntilRefresh > 0) {
-      refreshTimerRef.current = setTimeout(() => { refresh() }, msUntilRefresh)
+      const run = () => refresh().catch(e => {
+        // Server busy or offline: stay signed in and try again shortly.
+        if (!e?.expired) refreshTimerRef.current = setTimeout(run, 30_000)
+      })
+      refreshTimerRef.current = setTimeout(run, msUntilRefresh)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -47,19 +52,10 @@ export function AuthProvider({ children }) {
   }, [scheduleRefresh])
 
   // ── Refresh ───────────────────────────────────────────────────────────────
-  const refresh = useCallback(async () => {
+  // Rejects with error.expired = true only when the session is really over.
+  const refresh = useMemo(() => singleFlight(async () => {
     const storedRefresh = sessionStorage.getItem(REFRESH_KEY) || localStorage.getItem(REFRESH_KEY)
-    if (!storedRefresh) throw new Error('No refresh token')
-
-    const resp = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: storedRefresh }),
-    })
-
-    if (!resp.ok) throw new Error('Refresh failed')
-
-    const data = await resp.json()
+    const data = await requestRefresh(storedRefresh)
     applyAccessToken(data.access_token)
     if (data.refresh_token) {
       sessionStorage.setItem(REFRESH_KEY, data.refresh_token)
@@ -69,7 +65,7 @@ export function AuthProvider({ children }) {
       }
     }
     return data.access_token
-  }, [applyAccessToken])
+  }), [applyAccessToken])
 
   // ── Setup Login (no refresh token — setup sessions are short-lived only) ──
   const setupLogin = useCallback(async (username, password) => {
@@ -138,13 +134,21 @@ export function AuthProvider({ children }) {
       if (stored) {
         // Ensure both stores are populated so subsequent reads succeed regardless of source
         sessionStorage.setItem(REFRESH_KEY, stored)
-        try {
-          await refresh()
-        } catch {
-          sessionStorage.removeItem(REFRESH_KEY)
-          localStorage.removeItem(REFRESH_KEY)
-          setAccessToken(null)
-          setUser(null)
+        for (const waitMs of [2000, 4000, 8000, 0]) {
+          try {
+            await refresh()
+            break
+          } catch (e) {
+            if (e?.expired) {
+              sessionStorage.removeItem(REFRESH_KEY)
+              localStorage.removeItem(REFRESH_KEY)
+              setAccessToken(null)
+              setUser(null)
+              break
+            }
+            // Busy or restarting: retry, and keep the token so a reload can too.
+            if (waitMs) await new Promise(r => setTimeout(r, waitMs))
+          }
         }
       }
       setLoading(false)

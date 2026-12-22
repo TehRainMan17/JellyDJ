@@ -64,12 +64,14 @@ Cooldown rules (v2, unchanged):
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Optional
 
@@ -657,6 +659,21 @@ def handle_stop(body: dict, db: Session):
 
 # ── API endpoint ──────────────────────────────────────────────────────────────
 
+# Playback events run on one worker thread: off the event loop (they write to the
+# database, which can wait on a lock), but still strictly one at a time and in order,
+# as the in-memory start/progress/skip tracking expects.
+_event_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="webhook")
+
+
+async def _in_order(handler, body: dict, db: Session) -> None:
+    def work():
+        try:
+            handler(body, db)
+        finally:
+            db.close()
+    await asyncio.get_running_loop().run_in_executor(_event_worker, work)
+
+
 @router.post("/jellyfin")
 async def jellyfin_webhook(request: Request, db: Session = Depends(get_db)):
     _verify_webhook_secret(request)
@@ -675,13 +692,13 @@ async def jellyfin_webhook(request: Request, db: Session = Depends(get_db)):
 
     try:
         if "playbackstart" in raw_type:
-            handle_start(body, db)
+            await _in_order(handle_start, body, db)
             return {"ok": True, "event": "start"}
         elif "playbackprogress" in raw_type or "playbacktick" in raw_type:
-            handle_progress(body, db)
+            await _in_order(handle_progress, body, db)
             return {"ok": True, "event": "progress"}
         elif "playbackstop" in raw_type:
-            handle_stop(body, db)
+            await _in_order(handle_stop, body, db)
             return {"ok": True, "event": "stop"}
         elif "item" in raw_type and ("added" in raw_type or "new" in raw_type):
             # New item indexed in Jellyfin — check if any imported playlists need updating

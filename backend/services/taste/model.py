@@ -39,6 +39,7 @@ import json
 import math
 import random
 import re
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -220,6 +221,7 @@ class TasteModel:
 # ── Build ────────────────────────────────────────────────────────────────────
 
 _cache: dict[str, TasteModel] = {}
+_build_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 
 
 def invalidate(user_id: Optional[str] = None) -> None:
@@ -233,8 +235,12 @@ def get_model(db: Session, user_id: str, max_age: float = MODEL_CACHE_TTL_SECS) 
     m = _cache.get(user_id)
     if m is not None and time.time() - m.built_at < max_age:
         return m
-    m = build_model(db, user_id)
-    _cache[user_id] = m
+    # Requests arriving together wait for one build instead of each doing it.
+    with _build_locks[user_id]:
+        m = _cache.get(user_id)
+        if m is None or time.time() - m.built_at >= max_age:
+            m = build_model(db, user_id)
+            _cache[user_id] = m
     return m
 
 

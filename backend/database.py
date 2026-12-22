@@ -24,8 +24,16 @@ DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:////config/jellydj.db")
 # check_same_thread=False is required for SQLite when the same connection is
 # used across multiple threads (FastAPI runs request handlers in a thread pool).
 # This is safe here because SQLAlchemy manages connection pooling itself.
+# Pool size: sync request handlers run on up to 40 threads and each may hold a
+# connection, plus background jobs.  The default (15) ran dry under a page full of
+# covers, and a handler waiting for a connection on the event loop stalls the app.
+_pool_args = {} if DATABASE_URL == "sqlite://" or ":memory:" in DATABASE_URL else {
+    "pool_size": 10, "max_overflow": 50, "pool_timeout": 10,
+}
+
 engine = create_engine(
     DATABASE_URL,
+    **_pool_args,
     connect_args={
         "check_same_thread": False,
         # Without a timeout, concurrent writers (e.g. the 5-worker popularity

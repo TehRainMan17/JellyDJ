@@ -3,7 +3,9 @@
  *
  * Attaches Authorization: Bearer {accessToken} to every request.
  * On 401: attempts one silent token refresh, retries the request.
- * If refresh also fails: calls logout() and throws.
+ * If the server says the session is over (error.expired): calls logout() and throws.
+ * If the refresh failed for any other reason (server busy, restarting, offline) the
+ * user stays signed in and only this request fails.
  *
  * Usage:
  *   import { api } from '../lib/api.js'
@@ -43,7 +45,8 @@ async function request(method, path, body) {
     try {
       token = await _refresh()
       resp = await doFetch(token)
-    } catch {
+    } catch (e) {
+      if (!e?.expired) throw new Error("JellyDJ isn't responding right now. Try again in a moment.")
       await _logout()
       throw new Error('Session expired — please log in again.')
     }
@@ -62,6 +65,35 @@ async function request(method, path, body) {
   if (resp.status === 204) return null
 
   return resp.json()
+}
+
+const REFRESH_TIMEOUT_MS = 20_000
+
+/**
+ * Trade a refresh token for a new access token: POST /api/auth/refresh.
+ * Only a missing token or the server's own 401 sets `expired` on the error;
+ * timeouts, 5xx and network errors must never sign anyone out.
+ */
+export async function requestRefresh(refreshToken) {
+  const fail = (msg, expired) => Object.assign(new Error(msg), { expired })
+  if (!refreshToken) throw fail('No refresh token', true)
+  const resp = await fetch('/api/auth/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+    signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+  })
+  if (!resp.ok) throw fail(`Refresh failed: ${resp.status}`, resp.status === 401)
+  return resp.json()
+}
+
+/** Wrap an async function so calls made while one is running share its result. */
+export function singleFlight(fn) {
+  let running = null
+  return () => {
+    running ??= fn().finally(() => { running = null })
+    return running
+  }
 }
 
 export const api = {

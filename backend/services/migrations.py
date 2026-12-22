@@ -71,6 +71,7 @@ NEW_COLUMNS: list[tuple[str, str, str, str]] = [
     # v4: holiday tagging
     ("library_tracks", "holiday_tag",     "TEXT",    "NULL"),
     ("library_tracks", "holiday_exclude", "BOOLEAN", "0"),
+    ("library_tracks", "jellyfin_holiday", "TEXT",   "NULL"),
     ("track_scores",   "holiday_tag",     "TEXT",    "NULL"),
     ("track_scores",   "holiday_exclude", "BOOLEAN", "0"),
     # v5: Jellyfin album container ID for reliable album exclusion matching

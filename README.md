@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/release-v1.9.0-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.9.0" /></a>
+  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.10.0"><img src="https://img.shields.io/badge/release-v1.10.0-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.10.0" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/stargazers"><img src="https://img.shields.io/github/stars/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=5be6f5&labelColor=090b22&logoColor=5be6f5" alt="Stars" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/network/members"><img src="https://img.shields.io/github/forks/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=a28ffb&labelColor=090b22&logoColor=a28ffb" alt="Forks" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/issues"><img src="https://img.shields.io/github/issues/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=f87171&labelColor=090b22&logoColor=f87171" alt="Issues" /></a>
@@ -159,7 +159,7 @@ This is early days on this project and, as such, large portions are unfinished, 
 | | Feature | Description |
 |---|---|---|
 | 🧠 | **Per-User Taste Profiles** | Affinity scores built from play counts, recency, skips, favorites, and replay signals — per person |
-| ✨ | **Smart Mixes** | Spotify-style *Your Mix*, *Daily Mixes* (one per side of your taste, up to 8, named by genre, e.g. *Classic Hard Rock Mix*), *Discover Weekly*, *On Repeat*, *Rediscover* and *New Arrivals* — rebuilt automatically and pushed to Jellyfin. Driven by the Taste Engine: it learns from what you actually finish vs. skip, rotates tracks so you don't hear the same 50 songs forever, and keeps a steady trickle of new-to-you picks |
+| ✨ | **Smart Mixes** | Spotify-style *Your Mix*, *Daily Mixes* (one per side of your taste, up to 8, named by genre, e.g. *Classic Hard Rock Mix*), *Discover Weekly*, *On Repeat*, *Rediscover*, *New Arrivals* and seasonal *holiday mixes* — rebuilt automatically and pushed to Jellyfin. Driven by the Taste Engine: it learns from what you actually finish vs. skip, rotates tracks so you don't hear the same 50 songs forever, and keeps a steady trickle of new-to-you picks |
 | 🎧 | **Web Player** | Listen right in the browser: your mixes, albums, playlists, search and artist radio, with a queue, heart, shuffle/repeat, media keys and resume-after-reload. Web plays and skips teach your mixes just like phone plays |
 | 🚗 | **Android app + Android Auto** | Native player with a *For You* home, one-tap mixes, artist radio, voice search ("play Fleetwood Mac") and playlist shuffle in the car. In the car it starts playing the moment you connect — no manual sync, ever. Every play and skip feeds back into your mixes. Download the APK from [Releases](https://github.com/TehRainMan17/JellyDJ/releases) |
 | 📋 | **Smart Playlists** | *For You*, *New For You*, *Most Played*, *Recently Played* — auto-generated directly in Jellyfin |
@@ -293,7 +293,7 @@ Each moon represents one of the artist's top tracks. A red arc around the moon i
 
 ## ✨ Smart Mixes &amp; the Taste Engine
 
-Smart Mixes live under **Listen** and **Smart Mixes** in the sidebar (press ▶ to play them in the browser) and on the **For You** screen of the Android app and Android Auto. *Your Mix* and *Discover Weekly* are also mirrored to Jellyfin as playlists (e.g. *Your Mix - Ray*) so other Jellyfin apps get them too.
+Smart Mixes live under **Listen** and **Smart Mixes** in the sidebar (press ▶ to play them in the browser) and on the **For You** screen of the Android app and Android Auto. *Your Mix*, *Discover Weekly* and in-season holiday mixes are also mirrored to Jellyfin as playlists (e.g. *Your Mix - Ray*) so other Jellyfin apps get them too.
 
 | Mix | Refreshes | What it is |
 |---|---|---|
@@ -303,14 +303,26 @@ Smart Mixes live under **Listen** and **Smart Mixes** in the sidebar (press ▶ 
 | **On Repeat** | daily | What you've been playing most lately |
 | **Rediscover** | daily | Songs you loved but haven't played in months |
 | **New Arrivals** | daily | Recently added music, best matches first |
+| **Holiday mixes** | daily, in season only | Every song tagged for the holiday in Jellyfin, shuffled: *Christmas*, *Halloween*, *Easter*… Appears when the season starts and disappears when it ends |
 
 **How it picks tracks.** Every track has a "how much do you like this" estimate built from what you *finish*, *skip early*, *skip late*, favourite or dislike. Tracks you've never heard borrow an estimate from their album, artist, similar artists and genres. Picks are sampled from those estimates (so uncertain tracks get a fair chance instead of being ignored), then a separate **fatigue** factor keeps tracks you played heavily this week out of rotation for a while. Tracks JellyDJ *served* in the last few days are held back too (favourites only a little), so tomorrow's mixes aren't a rerun of today's. Plays started by JellyDJ itself count for a bit less than plays you chose, so mixes don't reinforce themselves into a 50-song loop.
+
+**Holiday mixes.** Give songs a genre or tag in Jellyfin that names the holiday (e.g. `Christmas`) and JellyDJ does the rest after its next library scan. The tag has to be on the songs; a tag on just the album isn't read. Only real tags count, so a song merely called "Ghost" won't land in *Halloween*. The mixes show up during these dates (server time zone, `TZ`):
+
+| Holiday | Dates | Holiday | Dates |
+|---|---|---|---|
+| Christmas | Dec 1 – 31 | Easter | Mar 15 – Apr 30 |
+| Hanukkah | Dec 1 – Jan 5 | Valentine's Day | Feb 1 – 14 |
+| New Year | Dec 26 – Jan 2 | Halloween | Oct 1 – 31 |
+| Thanksgiving | Nov 1 – 30 | | |
 
 **Variety check.** The Smart Mixes page shows how many different tracks were served recently, how many got played, the skip rate, and how many new-to-you tracks you finished, so you can see whether things are improving.
 
 **Voice.** "Hey Google, play Fleetwood Mac on JellyDJ" (or "play classic rock mix on JellyDJ", "play daily mix 2 on JellyDJ", "play music on JellyDJ").
 
 **Web player.** The **Listen** page is the browser version of the app's home screen. Pick a mix, album or playlist, search your library (by song, artist or album), or start a radio from a top artist. The player bar stays at the bottom of every page and has a heart, shuffle, repeat, a seek bar, volume and a queue. It works with your keyboard's media keys and the space bar, and a reload resumes where you were. Audio streams through JellyDJ using a short-lived stream ticket that only opens the stream and artwork proxies.
+
+**Artwork cache.** Album covers are fetched from Jellyfin once, then served from `/config/cache/artwork` for a week (up to 500 MB; change with `ARTWORK_CACHE_MB`). If you replace a cover in Jellyfin and want to see it right away, delete that folder.
 
 **Settings.** Pushing mixes to Jellyfin can be turned off with `smart_mix_push_enabled` in automation settings. *Rebuild now* on the Smart Mixes page forces a refresh.
 

@@ -805,7 +805,7 @@ def test_item_container_is_cached(monkeypatch):
         def __init__(self, *a, **k): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
-        async def get(self, url, headers=None):
+        async def get(self, url, headers=None, timeout=None):
             calls.append(url); return FakeResp()
 
     rm._container_cache.clear()

@@ -159,7 +159,8 @@ async def refresh(force: bool = False, push: bool = True, user_id: Optional[str]
     from services.taste.mixes import refresh_user
     from services.taste.push import push_user_mixes
     uid = _target_user(user, user_id)
-    built = refresh_user(db, uid, force=force)
+    from services.jellyfin_http import db_call
+    built = await db_call(db, lambda: refresh_user(db, uid, force=force))
     pushed = await push_user_mixes(db, uid) if push else 0
     return {"rebuilt": built, "pushed": pushed}
 

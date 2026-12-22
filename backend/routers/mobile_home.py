@@ -36,10 +36,12 @@ from starlette.responses import Response
 
 from auth import UserContext, get_current_user
 from database import get_db
+from services import artwork_cache, jellyfin_http
+from services.jellyfin_http import db_call
 from routers.mobile import (
+    ITEM_ID_RE,
     JELLYFIN_SESSION_GONE,
     MobileTrack,
-    _active_jellyfin_user_token,
     _jellydj_base_url,
     _jellyfin_connection,
     _jellyfin_user_tokens,
@@ -47,6 +49,8 @@ from routers.mobile import (
     _stream_url_for_item,
     _try_active_jellyfin_user_token,
     _try_jellyfin_connection,
+    artwork_creds,
+    playlist_cache,
 )
 
 log = logging.getLogger(__name__)
@@ -75,19 +79,10 @@ async def signed_art(item_id: str, s: str = "", w: int = Query(512, ge=64, le=10
                      db: Session = Depends(get_db)):
     if not hmac.compare_digest(s, sign_art(item_id)):
         raise HTTPException(status_code=403, detail="Bad signature")
-    from services.jellyfin_client import get_jellyfin_creds
-    try:
-        base_url, api_key = get_jellyfin_creds(db)
-    except Exception:
-        raise HTTPException(status_code=503, detail="Jellyfin not configured")
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(f"{base_url}/Items/{item_id}/Images/Primary",
-                                params={"maxWidth": w, "quality": 85},
-                                headers={"X-Emby-Token": api_key})
-    if resp.status_code != 200:
+    image = await artwork_cache.get_artwork(f"Items/{item_id}", w, lambda: artwork_creds(db))
+    if image is None:
         raise HTTPException(status_code=404, detail="No artwork")
-    return Response(content=resp.content,
-                    media_type=resp.headers.get("content-type", "image/jpeg"),
+    return Response(content=image[0], media_type=image[1],
                     headers={"cache-control": "public, max-age=604800"})
 
 
@@ -210,31 +205,34 @@ def _jump_back_in(db: Session, user_id: str, base: str, limit: int = 20) -> list
 def _top_artists(db: Session, user_id: str, base: str, limit: int = 12) -> list[HomeArtist]:
     from models import LibraryTrack
     from services.taste.model import get_model
-    m = get_model(db, user_id)
-    out = []
-    for a in m.top_artists(limit):
-        row = db.query(LibraryTrack.jellyfin_artist_id).filter(
-            func.lower(LibraryTrack.artist_name) == a.name.lower(),
-            LibraryTrack.jellyfin_artist_id.isnot(None)).first()
-        out.append(HomeArtist(name=a.name, image_url=art_url(base, row[0]) if row else None))
-    return out
+    artists = get_model(db, user_id).top_artists(limit)
+    # One library scan for all of them (lower() can't use the index).
+    lowered = func.lower(LibraryTrack.artist_name)
+    ids = dict(db.query(lowered, func.min(LibraryTrack.jellyfin_artist_id)).filter(
+        lowered.in_([a.name.lower() for a in artists]),
+        LibraryTrack.jellyfin_artist_id.isnot(None)).group_by(lowered).all())
+    return [HomeArtist(name=a.name, image_url=art_url(base, ids.get(a.name.lower())))
+            for a in artists]
 
 
 async def _playlists(db: Session, user_id: str, base: str) -> list[HomePlaylist]:
-    jf = _try_jellyfin_connection(db)
-    token = _try_active_jellyfin_user_token(user_id, db) if jf else None
+    jf, token = await db_call(db, lambda: (
+        _try_jellyfin_connection(db), _try_active_jellyfin_user_token(user_id, db)))
     if not jf or not token:
         return []
+
+    async def load() -> list[dict]:
+        resp = await jellyfin_http.client().get(
+            f"{jf}/Users/{user_id}/Items", headers={"X-Emby-Token": token}, timeout=10.0,
+            params={"IncludeItemTypes": "Playlist", "Recursive": "true",
+                    "SortBy": "DateCreated", "SortOrder": "Descending",
+                    "Fields": "ChildCount"})
+        resp.raise_for_status()
+        return resp.json().get("Items", [])
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{jf}/Users/{user_id}/Items", headers={"X-Emby-Token": token},
-                                    params={"IncludeItemTypes": "Playlist", "Recursive": "true",
-                                            "SortBy": "DateCreated", "SortOrder": "Descending",
-                                            "Fields": "ChildCount"})
-        if resp.status_code != 200:
-            return []
         out = []
-        for it in resp.json().get("Items", []):
+        for it in await playlist_cache.get(("home", user_id), load):
             iid = str(it.get("Id") or "")
             has_img = bool((it.get("ImageTags") or {}).get("Primary"))
             out.append(HomePlaylist(id=iid, name=it.get("Name") or "Playlist",
@@ -251,15 +249,23 @@ async def _playlists(db: Session, user_id: str, base: str) -> list[HomePlaylist]
 @router.get("/home", response_model=HomeResponse)
 async def home(request: Request, user: UserContext = Depends(get_current_user),
                db: Session = Depends(get_db)):
-    from models import SmartMix
     base = _jellydj_base_url(request)
-    mixes = db.query(SmartMix).filter_by(user_id=user.user_id).order_by(SmartMix.position).all()
+    # Building a taste model takes seconds of CPU, so never on the event loop.
+    parts = await db_call(db, _home_from_db, db, user.user_id, base)
+    return HomeResponse(**parts, playlists=await _playlists(db, user.user_id, base),
+                        generated_at=datetime.utcnow())
+
+
+def _home_from_db(db: Session, user_id: str, base: str) -> dict:
+    """Every part of the home screen that comes from JellyDJ's own database."""
+    from models import SmartMix
+    mixes = db.query(SmartMix).filter_by(user_id=user_id).order_by(SmartMix.position).all()
     if not mixes:
         # First launch: build mixes synchronously so the app never opens empty.
         try:
             from services.taste.mixes import refresh_user
-            refresh_user(db, user.user_id, force=True)
-            mixes = db.query(SmartMix).filter_by(user_id=user.user_id).order_by(SmartMix.position).all()
+            refresh_user(db, user_id, force=True)
+            mixes = db.query(SmartMix).filter_by(user_id=user_id).order_by(SmartMix.position).all()
         except Exception as exc:
             log.error("home: initial mix build failed: %s", exc, exc_info=True)
 
@@ -279,14 +285,12 @@ async def home(request: Request, user: UserContext = Depends(get_current_user),
             track_count=len(ids), generated_at=m.generated_at,
             cover_urls=[u for u in (art_url(base, albums.get(c) or c) for c in cover_ids) if u],
         ))
-    return HomeResponse(
-        mixes=home_mixes,
-        recently_added=_recent_albums(db, base),
-        jump_back_in=_jump_back_in(db, user.user_id, base),
-        top_artists=_top_artists(db, user.user_id, base),
-        playlists=await _playlists(db, user.user_id, base),
-        generated_at=datetime.utcnow(),
-    )
+    return {
+        "mixes": home_mixes,
+        "recently_added": _recent_albums(db, base),
+        "jump_back_in": _jump_back_in(db, user_id, base),
+        "top_artists": _top_artists(db, user_id, base),
+    }
 
 
 @router.get("/mixes/{mix_key}/tracks", response_model=list[MobileTrack])
@@ -339,13 +343,14 @@ class PlaybackReport(BaseModel):
 
 
 async def _report(db: Session, user_id: str, path: str, body: dict) -> bool:
-    jf = _try_jellyfin_connection(db)
-    if not jf:
+    # No Jellyfin token is not a 401: the player would refresh its login every 10 s.
+    jf, token = await db_call(db, lambda: (
+        _try_jellyfin_connection(db), _try_active_jellyfin_user_token(user_id, db)))
+    if not jf or not token:
         return False
-    token = _active_jellyfin_user_token(user_id, db)
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(f"{jf}{path}", json=body, headers={"X-Emby-Token": token})
+        resp = await jellyfin_http.client().post(f"{jf}{path}", json=body, timeout=8.0,
+                                                 headers={"X-Emby-Token": token})
         return resp.status_code in (200, 204)
     except Exception as exc:
         log.info("playback report %s failed: %s", path, exc)
@@ -394,12 +399,9 @@ class FavoriteState(BaseModel):
     is_favorite: bool
 
 
-_ITEM_ID_RE = re.compile(r"[0-9a-fA-F-]{32,36}")
-
-
 def _check_item_id(item_id: str) -> None:
     # The id goes into a Jellyfin URL; a decoded "?" or "/" must not reach it.
-    if not _ITEM_ID_RE.fullmatch(item_id):
+    if not ITEM_ID_RE.fullmatch(item_id):
         raise HTTPException(status_code=400, detail="Not a Jellyfin item id")
 
 
@@ -419,8 +421,9 @@ async def _jellyfin_as_user(db: Session, user_id: str, method: str, paths: list[
     drops any Jellyfin rejects (as the stream proxy does).  For each token, tries
     the paths in order, moving on when a route doesn't exist on this server.
     """
-    base = _jellyfin_connection(db)
-    for token in _jellyfin_user_tokens(user_id, db):
+    base, tokens = await db_call(
+        db, lambda: (_jellyfin_connection(db), _jellyfin_user_tokens(user_id, db)))
+    for token in tokens:
         resp = None
         for path in paths:
             resp = await client.request(method, f"{base}{path}", headers={"X-Emby-Token": token})
@@ -458,11 +461,11 @@ async def get_favorite(db: Session, user_id: str, item_id: str, client: httpx.As
         resp = await _jellyfin_as_user(db, user_id, "GET", _item_paths(user_id, item_id), client)
     except httpx.HTTPError as exc:
         log.info("Favourite state for %s: Jellyfin unreachable (%s); using stored value", item_id, exc)
-        return _local_favorite(db, user_id, item_id)
+        return await db_call(db, _local_favorite, db, user_id, item_id)
     if resp.status_code == 404:
         raise HTTPException(status_code=404, detail="Track not found in Jellyfin")
     if resp.status_code != 200:
-        return _local_favorite(db, user_id, item_id)
+        return await db_call(db, _local_favorite, db, user_id, item_id)
     return bool((resp.json().get("UserData") or {}).get("IsFavorite", False))
 
 
@@ -482,29 +485,29 @@ async def set_favorite(db: Session, user_id: str, item_id: str, value: bool,
         result = bool(resp.json().get("IsFavorite", value))
     except ValueError:
         result = value
-    _store_favorite(db, user_id, item_id, result)
+    await db_call(db, _store_favorite, db, user_id, item_id, result)
     return result
 
 
 @router.get("/favorites/{item_id}", response_model=FavoriteState)
 async def favorite_state(item_id: str, user: UserContext = Depends(get_current_user),
                          db: Session = Depends(get_db)):
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        return FavoriteState(item_id=item_id, is_favorite=await get_favorite(db, user.user_id, item_id, client))
+    return FavoriteState(item_id=item_id, is_favorite=await get_favorite(
+        db, user.user_id, item_id, jellyfin_http.client()))
 
 
 @router.post("/favorites/{item_id}", response_model=FavoriteState)
 async def add_favorite(item_id: str, user: UserContext = Depends(get_current_user),
                        db: Session = Depends(get_db)):
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        return FavoriteState(item_id=item_id, is_favorite=await set_favorite(db, user.user_id, item_id, True, client))
+    return FavoriteState(item_id=item_id, is_favorite=await set_favorite(
+        db, user.user_id, item_id, True, jellyfin_http.client()))
 
 
 @router.delete("/favorites/{item_id}", response_model=FavoriteState)
 async def remove_favorite(item_id: str, user: UserContext = Depends(get_current_user),
                           db: Session = Depends(get_db)):
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        return FavoriteState(item_id=item_id, is_favorite=await set_favorite(db, user.user_id, item_id, False, client))
+    return FavoriteState(item_id=item_id, is_favorite=await set_favorite(
+        db, user.user_id, item_id, False, jellyfin_http.client()))
 
 
 # ── Voice / search-to-play ───────────────────────────────────────────────────
@@ -553,6 +556,13 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
             ids = json.loads(row.item_ids or "[]")
             if ids:
                 return row.title, ids
+    # "christmas", "christmas music", "christmas songs" → the holiday mix, in season
+    q_holiday = re.sub(r" (music|songs|mix|playlist)$", "", q).replace("’", "'")
+    for row in db.query(SmartMix).filter_by(user_id=user_id, kind="holiday").all():
+        if q_holiday in ((row.title or "").lower(), row.mix_key.split("_", 1)[1].replace("_", " ")):
+            ids = json.loads(row.item_ids or "[]")
+            if ids:
+                return row.title, ids
     for key, words in (("discover_weekly", "discover weekly"), ("on_repeat", "on repeat"),
                        ("rediscover", "rediscover"), ("new_arrivals", "new arrivals")):
         if q == words:
@@ -591,7 +601,9 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
     # Genre word → matching Daily Mix title
     for m in db.query(SmartMix).filter_by(user_id=user_id).all():
         if q in (m.title or "").lower() or q in (m.subtitle or "").lower():
-            return m.title, json.loads(m.item_ids or "[]")
+            ids = json.loads(m.item_ids or "[]")
+            if ids:
+                return m.title, ids
 
     return _mix("your_mix")
 

@@ -54,7 +54,7 @@ async def _fetch_all_audio_items(base_url: str, api_key: str) -> list[dict]:
             params = {
                 "IncludeItemTypes": "Audio",
                 "Recursive": "true",
-                "Fields": "DateCreated,Genres,Album,AlbumArtist,Artists,AlbumArtists,"
+                "Fields": "DateCreated,Genres,Tags,Album,AlbumArtist,Artists,AlbumArtists,"
                           "IndexNumber,ParentIndexNumber,RunTimeTicks,ProductionYear,AlbumId",
                 "StartIndex": start_index,
                 "Limit": BATCH_SIZE,
@@ -215,6 +215,7 @@ def scan_library(db: Session, items: list[dict]) -> dict:
     Soft-deletes anything no longer present in Jellyfin.
     Returns stats dict.
     """
+    from services.holiday import holiday_from_labels, tag_library
     now = datetime.utcnow()
     seen_ids: set[str] = set()
     added = 0
@@ -238,6 +239,9 @@ def scan_library(db: Session, items: list[dict]) -> dict:
         track_name = item.get("Name", "")
         genre = _extract_genre(item)
         album_artist = item.get("AlbumArtist", "")
+        # Every genre and tag counts here, not just the first genre.
+        jellyfin_holiday = holiday_from_labels(
+            (item.get("Genres") or []) + (item.get("Tags") or []))
 
         if jid in existing:
             row = existing[jid]
@@ -247,6 +251,7 @@ def scan_library(db: Session, items: list[dict]) -> dict:
             row.album_name = album
             row.album_artist = album_artist
             row.genre = genre
+            row.jellyfin_holiday = jellyfin_holiday
             row.duration_ticks = item.get("RunTimeTicks")
             row.track_number = item.get("IndexNumber")
             row.disc_number = item.get("ParentIndexNumber")
@@ -267,6 +272,7 @@ def scan_library(db: Session, items: list[dict]) -> dict:
                 album_name=album,
                 album_artist=album_artist,
                 genre=genre,
+                jellyfin_holiday=jellyfin_holiday,
                 duration_ticks=item.get("RunTimeTicks"),
                 track_number=item.get("IndexNumber"),
                 disc_number=item.get("ParentIndexNumber"),
@@ -308,7 +314,6 @@ def scan_library(db: Session, items: list[dict]) -> dict:
     # are visible. This must succeed — a silent failure here leaves
     # holiday_exclude=NULL on LibraryTrack, which scoring_engine will read
     # as False, causing excluded holiday tracks to slip into playlists.
-    from services.holiday import tag_library
     holiday_stats = tag_library(db)
     stats["holiday_tagged"]    = holiday_stats["tagged"]
     stats["holiday_breakdown"] = holiday_stats["breakdown"]

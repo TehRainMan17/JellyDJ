@@ -42,11 +42,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
-import io
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from collections import defaultdict
 from auth import (
@@ -59,6 +59,7 @@ from auth import (
 from crypto import decrypt, encrypt
 from database import get_db
 from models import ConnectionSettings, ManagedUser, RefreshToken, SystemEvent
+from services.jellyfin_http import db_call
 
 log = logging.getLogger(__name__)
 
@@ -453,7 +454,7 @@ async def login(request: Request, body: LoginRequest, db: Session = Depends(get_
       5. Return access JWT + opaque refresh token
     """
     _check_rate_limit(request)
-    base_url = _jellyfin_url(db)
+    base_url = await db_call(db, _jellyfin_url, db)
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -487,6 +488,21 @@ async def login(request: Request, body: LoginRequest, db: Session = Depends(get_
     is_admin: bool = bool(data["User"].get("Policy", {}).get("IsAdministrator", False))
     jellyfin_token: str = data["AccessToken"]
 
+    access_token, refresh_token = await db_call(
+        db, _finish_login, db, jellyfin_user_id, jellyfin_username, is_admin, jellyfin_token,
+        body.remember_me)
+
+    return LoginResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        username=jellyfin_username,
+        is_admin=is_admin,
+    )
+
+
+def _finish_login(db: Session, jellyfin_user_id: str, jellyfin_username: str, is_admin: bool,
+                  jellyfin_token: str, long_session: bool) -> tuple[str, str]:
+    """Database half of login: user row, default playlists, tokens."""
     _upsert_managed_user(db, jellyfin_user_id, jellyfin_username, is_admin)
 
     # Auto-provision default playlists for this user on every login.
@@ -497,16 +513,9 @@ async def login(request: Request, body: LoginRequest, db: Session = Depends(get_
     except Exception as _prov_err:
         log.warning("Auto-provision on login failed for %s: %s", jellyfin_user_id, _prov_err)
 
-    access_token, refresh_token = _issue_tokens(
+    return _issue_tokens(
         db, jellyfin_user_id, jellyfin_username, is_admin, jellyfin_token,
-        long_session=body.remember_me,
-    )
-
-    return LoginResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        username=jellyfin_username,
-        is_admin=is_admin,
+        long_session=long_session,
     )
 
 
@@ -529,12 +538,39 @@ async def refresh(body: RefreshRequest, db: Session = Depends(get_db)):
     Returns HTTP 401 if the token is unknown, expired, or Jellyfin
     permanently rejects the stored session.
     """
-    invalid_exc = HTTPException(
+    token_hash = hash_token(body.refresh_token)
+    user_id, jellyfin_token, jf_base = await db_call(db, _load_refresh_session, db, token_hash)
+
+    # Re-validate the Jellyfin session to detect password changes.
+    # NOTE: We intentionally do NOT revoke the JellyDJ refresh token when
+    # Jellyfin rejects the stored session token.  Jellyfin sessions can expire
+    # due to inactivity, session-limit policies, or brief server unavailability.
+    # Revoking aggressively here deleted valid refresh tokens and caused
+    # the mobile companion app's WebView to always show the login screen.
+    # The JellyDJ session lifetime (30 days) is independent of the Jellyfin
+    # session; Jellyfin is only the credential store at login time.
+    if jf_base and not await _validate_jellyfin_token(jf_base, jellyfin_token):
+        log.warning(
+            "Jellyfin session expired for user %s during refresh "
+            "(Jellyfin token rejected) — JellyDJ session continues",
+            user_id,
+        )
+
+    # refresh_token is intentionally omitted — the client keeps its existing
+    # token. Returning null here signals "your token is still valid, keep it."
+    return RefreshResponse(access_token=await db_call(db, _extend_session, db, token_hash))
+
+
+def _invalid_refresh() -> HTTPException:
+    return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired refresh token",
     )
 
-    token_hash = hash_token(body.refresh_token)
+
+def _load_refresh_session(db: Session, token_hash: str) -> tuple[str, str, Optional[str]]:
+    """(user_id, Jellyfin token, Jellyfin base URL) for a valid refresh token, else 401."""
+    invalid_exc = _invalid_refresh()
     rt = db.query(RefreshToken).filter_by(token_hash=token_hash).first()
 
     if rt is None:
@@ -554,25 +590,15 @@ async def refresh(body: RefreshRequest, db: Session = Depends(get_db)):
     except Exception:
         log.error("Failed to decrypt stored Jellyfin token for user %s", rt.user_id)
         raise invalid_exc
+    return rt.user_id, jellyfin_token, _jellyfin_base_url_or_none(db)
 
-    # Re-validate the Jellyfin session to detect password changes.
-    # NOTE: We intentionally do NOT revoke the JellyDJ refresh token when
-    # Jellyfin rejects the stored session token.  Jellyfin sessions can expire
-    # due to inactivity, session-limit policies, or brief server unavailability.
-    # Revoking aggressively here deleted valid refresh tokens and caused
-    # the mobile companion app's WebView to always show the login screen.
-    # The JellyDJ session lifetime (30 days) is independent of the Jellyfin
-    # session; Jellyfin is only the credential store at login time.
-    jf_base = _jellyfin_base_url_or_none(db)
-    if jf_base:
-        valid = await _validate_jellyfin_token(jf_base, jellyfin_token)
-        if not valid:
-            log.warning(
-                "Jellyfin session expired for user %s during refresh "
-                "(Jellyfin token rejected) — JellyDJ session continues",
-                rt.user_id,
-            )
 
+def _extend_session(db: Session, token_hash: str) -> str:
+    """Slide the session's expiry window and return a new access JWT."""
+    rt = db.query(RefreshToken).filter_by(token_hash=token_hash).first()
+    if rt is None:      # logged out while we were checking with Jellyfin
+        raise _invalid_refresh()
+    user_id = rt.user_id
     managed = db.query(ManagedUser).filter_by(jellyfin_user_id=rt.user_id).first()
     username: str = managed.username if managed else ""
     is_admin: bool = bool(managed.is_admin) if managed else False
@@ -581,17 +607,19 @@ async def refresh(body: RefreshRequest, db: Session = Depends(get_db)):
     window = timedelta(
         days=LONG_SESSION_EXPIRE_DAYS if rt.long_session else REFRESH_TOKEN_EXPIRE_DAYS
     )
+    now = datetime.now(timezone.utc)
     rt.expires_at = now + window
     rt.last_used_at = now
-    db.commit()
+    try:
+        db.commit()
+    except OperationalError as exc:
+        # Database busy: sliding the window can wait, signing in can't.
+        db.rollback()
+        log.warning("Could not extend session for user %s: %s", user_id, exc)
 
-    access_token = create_access_token(
-        {"user_id": rt.user_id, "username": username, "is_admin": is_admin}
+    return create_access_token(
+        {"user_id": user_id, "username": username, "is_admin": is_admin}
     )
-
-    # refresh_token is intentionally omitted — the client keeps its existing
-    # token. Returning null here signals "your token is still valid, keep it."
-    return RefreshResponse(access_token=access_token)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -630,29 +658,16 @@ async def user_avatar(
     Proxy the Jellyfin profile image for the given user.
     Returns the image bytes on success, 404 if the user has no profile image.
     """
-    row = db.query(ConnectionSettings).filter_by(service="jellyfin").first()
-    if not row or not row.base_url or not row.api_key_encrypted:
-        raise HTTPException(status_code=404, detail="Jellyfin not configured")
-
-    base_url = row.base_url.rstrip("/")
-    api_key = decrypt(row.api_key_encrypted)
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(
-                f"{base_url}/Users/{jellyfin_user_id}/Images/Primary",
-                headers={"X-Emby-Token": api_key},
-                params={"maxWidth": 128, "quality": 80},
-            )
-    except httpx.RequestError:
+    from routers.mobile import ITEM_ID_RE, artwork_creds
+    from services.artwork_cache import get_artwork
+    image = None
+    if ITEM_ID_RE.fullmatch(jellyfin_user_id):
+        image = await get_artwork(f"Users/{jellyfin_user_id}", 128, lambda: artwork_creds(db))
+    if image is None:
         raise HTTPException(status_code=404, detail="No profile image")
 
-    if resp.status_code != 200:
-        raise HTTPException(status_code=404, detail="No profile image")
-
-    content_type = resp.headers.get("content-type", "image/jpeg")
-    return StreamingResponse(
-        io.BytesIO(resp.content),
-        media_type=content_type,
+    return Response(
+        content=image[0],
+        media_type=image[1],
         headers={"Cache-Control": "public, max-age=3600"},
     )

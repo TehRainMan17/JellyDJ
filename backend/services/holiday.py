@@ -18,6 +18,7 @@ Supported holidays and their windows
 
 Detection strategy (in priority order)
 ────────────────────────────────────────
+  0. Any Jellyfin genre or tag names the holiday (LibraryTrack.jellyfin_holiday)
   1. Genre field contains a holiday keyword  (fastest, data from Jellyfin)
   2. Album name contains holiday keywords
   3. Track name contains holiday keywords
@@ -33,6 +34,8 @@ Public API
   is_in_season(holiday_slug) → bool
   should_exclude(track)      → bool         (True = keep out of playlists now)
   tag_library(db)            → dict         (stats)
+  holiday_from_labels(labels)  → str | None (explicit Jellyfin genres/tags only)
+  active_playlist_holidays(db) → list[str]  (holidays that get a mix today)
 """
 from __future__ import annotations
 
@@ -134,6 +137,39 @@ _SEASON_WINDOWS: dict[str, tuple[tuple[int,int], tuple[int,int]]] = {
     slug: (start, end) for slug, _kw, start, end in HOLIDAY_RULES
 }
 
+# ── Seasonal playlists ────────────────────────────────────────────────────────
+#
+# Stricter than HOLIDAY_RULES on purpose: a playlist should hold only songs whose
+# Jellyfin genres/tags *name* the holiday, not every song with "ghost" or "carol"
+# in its title.  Keywords are compared after _normalise(), so no punctuation.
+
+LABEL_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "christmas":    ("christmas", "xmas", "x mas", "noel", "noël", "navidad",
+                     "weihnachten", "weihnachtsmusik", "yule", "yuletide"),
+    "hanukkah":     ("hanukkah", "chanukah", "hannukah", "hanukah"),
+    "halloween":    ("halloween",),
+    "thanksgiving": ("thanksgiving",),
+    "easter":       ("easter",),
+    "valentines":   ("valentine", "valentines"),
+    "new_year":     ("new year", "new years"),
+}
+
+HOLIDAY_TITLES: dict[str, str] = {
+    "christmas": "Christmas", "hanukkah": "Hanukkah", "halloween": "Halloween",
+    "thanksgiving": "Thanksgiving", "easter": "Easter",
+    "valentines": "Valentine's Day", "new_year": "New Year",
+}
+
+# When the playlist is shown, where that is tighter than the season window above
+# (which only decides when holiday songs stop being hidden from other playlists).
+PLAYLIST_WINDOWS: dict[str, tuple[tuple[int,int], tuple[int,int]]] = {
+    **_SEASON_WINDOWS,
+    "christmas":  ((12, 1),  (12, 31)),
+    "halloween":  ((10, 1),  (10, 31)),
+    "valentines": ((2, 1),   (2, 14)),
+    "new_year":   ((12, 26), (1, 2)),
+}
+
 
 # ── Season window arithmetic ──────────────────────────────────────────────────
 
@@ -190,17 +226,51 @@ def _match_holiday(text: str) -> Optional[str]:
     return None
 
 
+def holiday_from_labels(labels) -> Optional[str]:
+    """
+    Holiday slug named by a track's Jellyfin genres/tags, or None.
+    If several holidays are named, the first in HOLIDAY_RULES order wins.
+    """
+    norm = [" ".join(_normalise(str(label)).split()) for label in labels if label]
+    for slug, _kw, _start, _end in HOLIDAY_RULES:
+        for kw in LABEL_KEYWORDS[slug]:
+            if any(re.search(rf"\b{re.escape(kw)}\b", n) for n in norm):
+                return slug
+    return None
+
+
+def active_playlist_holidays(db: Session, today: Optional[date] = None) -> list[str]:
+    """
+    Holidays whose playlist should exist today: inside PLAYLIST_WINDOWS and with
+    at least one song tagged in Jellyfin.  Uses the server's local date (TZ), so
+    playlists appear and disappear at the household's midnight.
+    """
+    from models import LibraryTrack
+    today = today or date.today()
+    tagged = {r[0] for r in db.query(LibraryTrack.jellyfin_holiday).filter(
+        LibraryTrack.jellyfin_holiday.isnot(None),
+        LibraryTrack.missing_since.is_(None)).distinct()}
+    return [slug for slug, _kw, _s, _e in HOLIDAY_RULES
+            if slug in tagged and _in_window(today, *PLAYLIST_WINDOWS[slug])]
+
+
 def tag_track(track) -> Optional[str]:
     """
     Inspect a LibraryTrack ORM object and return a holiday slug if detected,
     or None if the track has no holiday association.
 
     Detection priority:
+      0. Explicit Jellyfin genre/tag (jellyfin_holiday, set by the scanner)
       1. Genre
       2. Album name
       3. Track name
       4. Last.fm tags (stored as JSON list on LibraryTrack.tags)
     """
+    # 0. Explicitly tagged in Jellyfin
+    explicit = getattr(track, "jellyfin_holiday", None)
+    if explicit:
+        return explicit
+
     # 1. Genre
     if track.genre:
         hit = _match_holiday(track.genre)
