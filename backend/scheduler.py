@@ -535,7 +535,7 @@ async def _run_smart_mixes(force: bool = False, only_user: str | None = None):
     global _smart_mix_last_prune
     from database import SessionLocal
     from models import ManagedUser, AutomationSettings
-    from services.taste.mixes import refresh_user, prune_exposures
+    from services.taste.mixes import SHARED_USER, prune_exposures, refresh_holidays, refresh_user
     from services.taste.push import push_user_mixes
 
     db = SessionLocal()
@@ -543,6 +543,15 @@ async def _run_smart_mixes(force: bool = False, only_user: str | None = None):
         settings = db.query(AutomationSettings).first()
         push_enabled = True if settings is None else bool(
             getattr(settings, "smart_mix_push_enabled", True) in (True, 1, None))
+        try:
+            built = refresh_holidays(db)
+            if built:
+                log.info("Holiday mixes: rebuilt %s", ", ".join(built))
+            if push_enabled:
+                await push_user_mixes(db, SHARED_USER)
+        except Exception as exc:
+            log.error("Holiday mix refresh failed: %s", exc, exc_info=True)
+            db.rollback()
         users = db.query(ManagedUser).filter_by(has_activated=True).all()
         for u in users:
             if only_user and u.jellyfin_user_id != only_user:

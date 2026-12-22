@@ -742,7 +742,7 @@ def test_push_skips_and_removes_unpushed_mixes(seeded, monkeypatch):
 
     async def fake_admin(*a): return "admin"
     async def fake_find(*a, **k): return None
-    async def fake_create(base, key, name, admin, ids): created.append(name); return "pl-" + name
+    async def fake_create(base, key, name, admin, ids, public=False): created.append(name); return "pl-" + name
     async def fake_delete(base, key, pid): deleted.append(pid); return True
     async def fake_sleep(*a): return None
 

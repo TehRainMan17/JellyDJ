@@ -5,7 +5,8 @@ Push Smart Mixes into Jellyfin as regular playlists so every client
 Only a small set is pushed (PUSH_KEYS): this exists so third-party clients get a
 couple of great playlists, not a wall of "Daily Mix N" entries. Every mix is
 still available in the JellyDJ app and Android Auto. In-season holiday mixes are
-pushed too, and their playlist is removed when the season ends. A previously pushed mix that
+pushed too, as one playlist for the whole household (push_user_mixes with
+SHARED_USER), and it is removed when the season ends. A previously pushed mix that
 is no longer in PUSH_KEYS has its Jellyfin playlist removed.
 
 Jellyfin names are stable ("Daily Mix 1 - Ray") even when the in-app title
@@ -46,7 +47,7 @@ def jellyfin_name(mix_key: str, username: str) -> str:
         label = f"Daily Mix {mix_key.split('_', 1)[1]}"
     elif mix_key.startswith("holiday_"):
         slug = mix_key.split("_", 1)[1]
-        label = HOLIDAY_TITLES.get(slug, slug.title())
+        return f"{HOLIDAY_TITLES.get(slug, slug.title())} Mix"     # one for everybody
     else:
         label = STABLE_LABELS.get(mix_key, mix_key.replace("_", " ").title())
     return f"{label} - {username}"
@@ -77,7 +78,7 @@ async def _delete_playlist(base_url: str, api_key: str, playlist_id: str) -> boo
 async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) -> int:
     """Write this user's mixes to Jellyfin. Returns playlists written."""
     from models import ManagedUser, SmartMix
-    from services.taste.mixes import is_visible
+    from services.taste.mixes import SHARED_USER, is_visible
     from services.playlist_writer import (
         _add_to_playlist, _clear_playlist, _create_playlist, _find_playlist, _jellyfin_creds,
     )
@@ -94,8 +95,9 @@ async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) ->
     written = 0
     in_season = {f"holiday_{s}" for s in active_playlist_holidays(db)}
     for mix in db.query(SmartMix).filter_by(user_id=user_id).all():
-        if mix.kind == "holiday" and mix.mix_key not in in_season:
-            # Season over: remove the playlist, then the row. On failure keep
+        shared = user_id == SHARED_USER
+        if mix.kind == "holiday" and not (shared and mix.mix_key in in_season):
+            # Season over, or a per-user copy from v1.10.0: remove the playlist, then the row. On failure keep
             # the row so the next run tries again.
             if not mix.jellyfin_playlist_id or await _delete_playlist(
                     base_url, api_key, mix.jellyfin_playlist_id):
@@ -116,7 +118,11 @@ async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) ->
             continue
         name = jellyfin_name(mix.mix_key, username)
         try:
-            pid = mix.jellyfin_playlist_id or await _find_playlist(base_url, api_key, name, admin_id)
+            pid = mix.jellyfin_playlist_id
+            if not pid and not shared:
+                # Never adopt a shared mix's playlist by name: "Christmas Mix" could
+                # be one somebody made by hand, and adopting it would wipe it.
+                pid = await _find_playlist(base_url, api_key, name, admin_id)
             if pid:
                 ok = await _clear_playlist(base_url, api_key, pid, admin_id)
                 if ok is False:
@@ -124,7 +130,7 @@ async def push_user_mixes(db: Session, user_id: str, only_stale: bool = True) ->
             if pid:
                 await _add_to_playlist(base_url, api_key, pid, ids, admin_id)
             else:
-                pid = await _create_playlist(base_url, api_key, name, admin_id, ids)
+                pid = await _create_playlist(base_url, api_key, name, admin_id, ids, public=shared)
             if pid:
                 mix.jellyfin_playlist_id = pid
                 mix.pushed_at = datetime.utcnow()

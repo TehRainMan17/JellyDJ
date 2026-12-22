@@ -47,16 +47,11 @@ def db():
 
 @pytest.fixture
 def today(monkeypatch):
-    """Set the local date seen by services.holiday: today(date(...))."""
+    """Set the local date everywhere the code asks for it: today(date(...))."""
     def _set(d):
         monkeypatch.setattr(holiday, "date", SimpleNamespace(today=lambda: d))
-        # due_keys derives "today" from the clock; pin it to the same day.
-        now = datetime(d.year, d.month, d.day, 12).astimezone(timezone.utc).replace(tzinfo=None)
-        monkeypatch.setattr(mixes, "due_keys", lambda db, u, _n=None, _r=_real_due: _r(db, u, now))
+        monkeypatch.setattr(mixes, "_local_date", lambda _utc: d)
     return _set
-
-
-_real_due = mixes.due_keys
 
 
 def _add(db, n=12, slug="christmas", prefix="x"):
@@ -68,8 +63,8 @@ def _add(db, n=12, slug="christmas", prefix="x"):
     db.commit()
 
 
-def _row(db, key="holiday_christmas"):
-    return db.query(SmartMix).filter_by(user_id=USER, mix_key=key).first()
+def _row(db, key="holiday_christmas", user=mixes.SHARED_USER):
+    return db.query(SmartMix).filter_by(user_id=user, mix_key=key).first()
 
 
 # ── Detection ────────────────────────────────────────────────────────────────
@@ -139,7 +134,7 @@ def test_mix_has_every_tagged_song_and_only_those(db, today):
     _add(db, 130)
     _add(db, 5, slug="halloween", prefix="h")
     _add(db, 5, slug=None, prefix="p")
-    assert "holiday_christmas" in mixes.refresh_user(db, USER)
+    assert "holiday_christmas" in mixes.refresh_holidays(db)
     row = _row(db)
     assert sorted(json.loads(row.item_ids)) == sorted(f"x{i}" for i in range(130))
     assert (row.title, row.kind) == ("Christmas", "holiday")
@@ -153,42 +148,56 @@ def test_stale_holiday_exclude_flag_does_not_empty_the_mix(db, today):
     _add(db)
     db.query(LibraryTrack).update({"holiday_exclude": True})
     db.commit()
-    mixes.refresh_user(db, USER)
+    mixes.refresh_holidays(db)
     assert len(json.loads(_row(db).item_ids)) == 12
 
 
-def test_excluded_albums_and_disliked_songs_stay_out(db, today):
+def test_only_excluded_albums_stay_out_not_one_persons_dislikes(db, today):
     today(XMAS)
     _add(db)
     db.add(ExcludedAlbum(jellyfin_album_id="alx0", album_name="Album x0", artist_name="Artist 0"))
     db.add(TrackCooldown(user_id=USER, jellyfin_item_id="x1", status="permanent"))
     db.commit()
-    mixes.refresh_user(db, USER)
+    mixes.refresh_holidays(db)
     ids = set(json.loads(_row(db).item_ids))
-    assert not ids & {"x0", "x6", "x1"}
-    assert len(ids) == 9
+    assert not ids & {"x0", "x6"} and "x1" in ids and len(ids) == 10
 
 
 def test_reshuffles_once_per_local_day(db):
     _add(db, 40)
     noon = datetime(2026, 12, 22, 12).astimezone(timezone.utc).replace(tzinfo=None)
-    assert "holiday_christmas" in _real_due(db, USER, noon)
-    db.add(SmartMix(user_id=USER, mix_key="holiday_christmas", kind="holiday", generated_at=noon))
+    assert mixes.refresh_holidays(db, noon) == ["holiday_christmas"]
+    first = json.loads(_row(db).item_ids)
+    _row(db).generated_at = noon
     db.commit()
-    assert "holiday_christmas" not in _real_due(db, USER, noon + timedelta(hours=11))
-    assert "holiday_christmas" in _real_due(db, USER, noon + timedelta(hours=13))
-    m = taste_model.build_model(db, USER)
-    a, b = (mixes.build_holiday_mixes(db, USER, m, random.Random(s), today=XMAS)[0].item_ids
-            for s in (1, 2))
-    assert a != b and sorted(a) == sorted(b)
+    assert mixes.refresh_holidays(db, noon + timedelta(hours=11)) == []
+    assert mixes.refresh_holidays(db, noon + timedelta(hours=13)) == ["holiday_christmas"]
+    second = json.loads(_row(db).item_ids)
+    assert first != second and sorted(first) == sorted(second)
+
+
+def test_one_mix_seen_by_everyone(db, today):
+    from routers.mixes import get_mix, list_mixes
+    from auth import UserContext
+    today(XMAS)
+    _add(db)
+    assert mixes.refresh_holidays(db) == ["holiday_christmas"]
+    mixes.refresh_user(db, USER, force=True)
+    assert db.query(SmartMix).filter_by(kind="holiday").count() == 1
+    orders = []
+    for uid in (USER, "user2"):
+        u = UserContext(uid, uid, False)
+        assert [m["key"] for m in list_mixes(None, u, db)].count("holiday_christmas") == 1
+        orders.append([t["id"] for t in get_mix("holiday_christmas", None, u, db)["tracks"]])
+    assert orders[0] == orders[1] and len(orders[0]) == 12
 
 
 def test_retired_after_season(db, today):
     today(XMAS)
     _add(db)
-    mixes.refresh_user(db, USER)
+    mixes.refresh_holidays(db)
     today(date(2027, 1, 1))
-    mixes.refresh_user(db, USER)
+    mixes.refresh_holidays(db)
     assert _row(db) is None
 
 
@@ -203,8 +212,9 @@ def test_small_holiday_mix_is_visible():
 def jellyfin(monkeypatch):
     state = SimpleNamespace(created={}, deleted=[], delete_ok=True)
     async def admin(*a): return "admin"
-    async def find(*a): return None
-    async def create(b, k, name, uid, ids): state.created[name] = ids; return "pl-" + name
+    async def find(b, k, name, uid): return "somebodys-own-playlist" if "Christmas" in name else None
+    async def create(b, k, name, uid, ids, public=False):
+        state.created[name] = ids; state.public = public; return "pl-" + name
     async def delete(b, k, pid): state.deleted.append(pid); return state.delete_ok
     async def no_sleep(*a): return None
     monkeypatch.setattr(pw, "_jellyfin_creds", lambda db: ("http://jf", "k"))
@@ -219,20 +229,45 @@ def jellyfin(monkeypatch):
 def test_push_creates_then_removes_playlist(db, today, jellyfin):
     today(XMAS)
     _add(db)
-    mixes.refresh_user(db, USER)
-    asyncio.run(push.push_user_mixes(db, USER))
-    assert len(jellyfin.created["Christmas - Sam"]) == 12
+    mixes.refresh_holidays(db)
+    asyncio.run(push.push_user_mixes(db, mixes.SHARED_USER))
+    assert len(jellyfin.created["Christmas Mix"]) == 12
 
     today(date(2027, 1, 1))
-    mixes.refresh_user(db, USER)
+    mixes.refresh_holidays(db)
     assert _row(db).item_ids == "[]"                # hidden in the apps right away
     jellyfin.delete_ok = False                      # Jellyfin down: keep the row and retry
-    asyncio.run(push.push_user_mixes(db, USER))
+    asyncio.run(push.push_user_mixes(db, mixes.SHARED_USER))
     assert _row(db) is not None
     jellyfin.delete_ok = True
-    asyncio.run(push.push_user_mixes(db, USER))
+    asyncio.run(push.push_user_mixes(db, mixes.SHARED_USER))
     assert _row(db) is None
-    assert jellyfin.deleted == ["pl-Christmas - Sam"] * 2
+    assert jellyfin.deleted == ["pl-Christmas Mix"] * 2
+
+
+def test_push_makes_a_public_playlist_and_never_adopts_one_by_name(db, today, jellyfin):
+    today(XMAS)                       # fake find() reports a hand-made "Christmas Mix"
+    _add(db)
+    mixes.refresh_holidays(db)
+    asyncio.run(push.push_user_mixes(db, mixes.SHARED_USER))
+    assert jellyfin.public is True
+    assert _row(db).jellyfin_playlist_id == "pl-Christmas Mix"
+
+
+def test_per_user_copies_from_1_10_0_are_cleaned_up(db, today, jellyfin):
+    today(XMAS)
+    _add(db)
+    for uid, pid in ((USER, "old-playlist"), ("user2", None)):
+        db.add(SmartMix(user_id=uid, mix_key="holiday_christmas", kind="holiday", title="Christmas",
+                        item_ids='["x1"]', generated_at=datetime.utcnow(), jellyfin_playlist_id=pid))
+    db.commit()
+    mixes.refresh_holidays(db)
+    assert _row(db, user="user2") is None
+    assert _row(db, user=USER).item_ids == "[]"      # hidden until its playlist is gone
+    asyncio.run(push.push_user_mixes(db, mixes.SHARED_USER))
+    asyncio.run(push.push_user_mixes(db, USER))
+    assert jellyfin.deleted == ["old-playlist"]
+    assert [r.user_id for r in db.query(SmartMix).filter_by(kind="holiday")] == [mixes.SHARED_USER]
 
 
 def test_clear_playlist_deletes_in_batches(monkeypatch):
@@ -265,6 +300,18 @@ def test_voice_plays_holiday_mix(db, today, q):
     from routers.mobile_home import resolve_voice
     today(XMAS)
     _add(db)
-    mixes.refresh_user(db, USER)
+    mixes.refresh_holidays(db)
     title, ids = resolve_voice(db, USER, q)
     assert title == "Christmas" and len(ids) == 12
+
+
+def test_scheduler_job_builds_and_pushes_one_shared_playlist(db, today, jellyfin, monkeypatch):
+    import database
+    import scheduler
+    today(XMAS)
+    _add(db)
+    db.add(ManagedUser(jellyfin_user_id="user2", username="Alex", has_activated=True))
+    db.commit()
+    monkeypatch.setattr(database, "SessionLocal", lambda: db)
+    asyncio.run(scheduler._run_smart_mixes())
+    assert [n for n in jellyfin.created if "Christmas" in n] == ["Christmas Mix"]

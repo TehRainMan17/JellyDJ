@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.10.0"><img src="https://img.shields.io/badge/release-v1.10.0-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.10.0" /></a>
+  <a href="https://github.com/TehRainMan17/JellyDJ/releases/tag/v1.10.1"><img src="https://img.shields.io/badge/release-v1.10.1-5be6f5?style=for-the-badge&labelColor=090b22" alt="v1.10.1" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/stargazers"><img src="https://img.shields.io/github/stars/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=5be6f5&labelColor=090b22&logoColor=5be6f5" alt="Stars" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/network/members"><img src="https://img.shields.io/github/forks/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=a28ffb&labelColor=090b22&logoColor=a28ffb" alt="Forks" /></a>
   <a href="https://github.com/TehRainMan17/JellyDJ/issues"><img src="https://img.shields.io/github/issues/TehRainMan17/JellyDJ?style=for-the-badge&logo=github&color=f87171&labelColor=090b22&logoColor=f87171" alt="Issues" /></a>
@@ -293,7 +293,7 @@ Each moon represents one of the artist's top tracks. A red arc around the moon i
 
 ## ✨ Smart Mixes &amp; the Taste Engine
 
-Smart Mixes live under **Listen** and **Smart Mixes** in the sidebar (press ▶ to play them in the browser) and on the **For You** screen of the Android app and Android Auto. *Your Mix*, *Discover Weekly* and in-season holiday mixes are also mirrored to Jellyfin as playlists (e.g. *Your Mix - Ray*) so other Jellyfin apps get them too.
+Smart Mixes live under **Listen** and **Smart Mixes** in the sidebar (press ▶ to play them in the browser) and on the **For You** screen of the Android app and Android Auto. *Your Mix* and *Discover Weekly* are also mirrored to Jellyfin as playlists (e.g. *Your Mix - Sam*), plus one shared playlist per in-season holiday (e.g. *Christmas Mix*), so other Jellyfin apps get them too.
 
 | Mix | Refreshes | What it is |
 |---|---|---|
@@ -303,7 +303,7 @@ Smart Mixes live under **Listen** and **Smart Mixes** in the sidebar (press ▶ 
 | **On Repeat** | daily | What you've been playing most lately |
 | **Rediscover** | daily | Songs you loved but haven't played in months |
 | **New Arrivals** | daily | Recently added music, best matches first |
-| **Holiday mixes** | daily, in season only | Every song tagged for the holiday in Jellyfin, shuffled: *Christmas*, *Halloween*, *Easter*… Appears when the season starts and disappears when it ends |
+| **Holiday mixes** | daily, in season only | Every song tagged for the holiday in Jellyfin, shuffled: *Christmas*, *Halloween*, *Easter*… One mix shared by everyone. Appears when the season starts and disappears when it ends |
 
 **How it picks tracks.** Every track has a "how much do you like this" estimate built from what you *finish*, *skip early*, *skip late*, favourite or dislike. Tracks you've never heard borrow an estimate from their album, artist, similar artists and genres. Picks are sampled from those estimates (so uncertain tracks get a fair chance instead of being ignored), then a separate **fatigue** factor keeps tracks you played heavily this week out of rotation for a while. Tracks JellyDJ *served* in the last few days are held back too (favourites only a little), so tomorrow's mixes aren't a rerun of today's. Plays started by JellyDJ itself count for a bit less than plays you chose, so mixes don't reinforce themselves into a 50-song loop.
 

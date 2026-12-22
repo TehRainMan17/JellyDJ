@@ -19,6 +19,13 @@ _Nothing pending._
 
 ---
 
+## [1.10.1] — 2026-12-22
+
+### Changed
+- `!!!` **Holiday mixes are shared.** Christmas is Christmas, so there is now one mix and one Jellyfin playlist (e.g. *Christmas Mix*) for the whole household instead of one per person. One person's dislikes no longer affect it; excluded albums still stay out. The per-person playlists made by v1.10.0 are removed automatically. A playlist you made yourself is never touched, even if it has the same name.
+
+---
+
 ## [1.10.0] — 2026-12-22
 
 ### Added

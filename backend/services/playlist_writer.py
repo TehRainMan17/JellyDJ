@@ -63,9 +63,13 @@ async def _find_playlist(
 
 async def _create_playlist(
     base_url: str, api_key: str, name: str, admin_user_id: str,
-    item_ids: list[str],
+    item_ids: list[str], public: bool = False,
 ) -> Optional[str]:
-    """Create a new Jellyfin playlist and return its ID."""
+    """Create a new Jellyfin playlist and return its ID.
+
+    public=True asks for it to be visible to every Jellyfin user; otherwise the
+    server's default applies.
+    """
     headers = {"X-Emby-Token": api_key, "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
@@ -76,6 +80,7 @@ async def _create_playlist(
                 "Ids": item_ids,
                 "UserId": admin_user_id,
                 "MediaType": "Audio",
+                **({"IsPublic": True} if public else {}),
             },
         )
         if resp.status_code not in (200, 201):

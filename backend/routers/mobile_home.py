@@ -270,7 +270,8 @@ def _home_from_db(db: Session, user_id: str, base: str) -> dict:
             log.error("home: initial mix build failed: %s", exc, exc_info=True)
 
     from models import LibraryTrack
-    from services.taste.mixes import is_visible
+    from services.taste.mixes import is_visible, visible_mixes
+    mixes = visible_mixes(db, user_id).order_by(SmartMix.position).all()
     home_mixes = []
     for m in mixes:
         ids = json.loads(m.item_ids or "[]")
@@ -296,8 +297,8 @@ def _home_from_db(db: Session, user_id: str, base: str) -> dict:
 @router.get("/mixes/{mix_key}/tracks", response_model=list[MobileTrack])
 def mix_tracks(mix_key: str, request: Request, user: UserContext = Depends(get_current_user),
                db: Session = Depends(get_db)):
-    from models import SmartMix
-    m = db.query(SmartMix).filter_by(user_id=user.user_id, mix_key=mix_key).first()
+    from services.taste.mixes import visible_mixes
+    m = visible_mixes(db, user.user_id).filter_by(mix_key=mix_key).first()
     if m is None:
         raise HTTPException(status_code=404, detail="Mix not found")
     return _tracks_for(db, json.loads(m.item_ids or "[]"), _jellydj_base_url(request))
@@ -524,7 +525,7 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
     track radio, genre word → best matching Daily Mix, otherwise Your Mix.
     """
     from models import LibraryTrack, SmartMix
-    from services.taste.mixes import build_radio
+    from services.taste.mixes import build_radio, visible_mixes
     from services.taste.model import get_model, norm_artist
 
     q = (query or "").strip().lower()
@@ -558,7 +559,7 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
                 return row.title, ids
     # "christmas", "christmas music", "christmas songs" → the holiday mix, in season
     q_holiday = re.sub(r" (music|songs|mix|playlist)$", "", q).replace("’", "'")
-    for row in db.query(SmartMix).filter_by(user_id=user_id, kind="holiday").all():
+    for row in visible_mixes(db, user_id).filter_by(kind="holiday").all():
         if q_holiday in ((row.title or "").lower(), row.mix_key.split("_", 1)[1].replace("_", " ")):
             ids = json.loads(row.item_ids or "[]")
             if ids:
@@ -599,7 +600,7 @@ def resolve_voice(db: Session, user_id: str, query: str) -> tuple[str, list[str]
         return mix.title, mix.item_ids
 
     # Genre word → matching Daily Mix title
-    for m in db.query(SmartMix).filter_by(user_id=user_id).all():
+    for m in visible_mixes(db, user_id).all():
         if q in (m.title or "").lower() or q in (m.subtitle or "").lower():
             ids = json.loads(m.item_ids or "[]")
             if ids:

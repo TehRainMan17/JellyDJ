@@ -91,8 +91,8 @@ def list_mixes(user_id: Optional[str] = None, user: UserContext = Depends(get_cu
                db: Session = Depends(get_db)):
     from models import SmartMix
     uid = _target_user(user, user_id)
-    from services.taste.mixes import is_visible
-    rows = db.query(SmartMix).filter_by(user_id=uid).order_by(SmartMix.position).all()
+    from services.taste.mixes import is_visible, visible_mixes
+    rows = visible_mixes(db, uid).order_by(SmartMix.position).all()
     metas = [_mix_meta(m, db) for m in rows]
     return [m for m in metas if is_visible(m["kind"], m["track_count"])]
 
@@ -156,21 +156,21 @@ def explain(item_id: str, user_id: Optional[str] = None,
 @router.post("/refresh")
 async def refresh(force: bool = False, push: bool = True, user_id: Optional[str] = None,
                   user: UserContext = Depends(get_current_user), db: Session = Depends(get_db)):
-    from services.taste.mixes import refresh_user
+    from services.taste.mixes import SHARED_USER, refresh_holidays, refresh_user
     from services.taste.push import push_user_mixes
     uid = _target_user(user, user_id)
     from services.jellyfin_http import db_call
-    built = await db_call(db, lambda: refresh_user(db, uid, force=force))
-    pushed = await push_user_mixes(db, uid) if push else 0
+    built = await db_call(db, lambda: refresh_holidays(db) + refresh_user(db, uid, force=force))
+    pushed = (await push_user_mixes(db, SHARED_USER) + await push_user_mixes(db, uid)) if push else 0
     return {"rebuilt": built, "pushed": pushed}
 
 
 @router.get("/{mix_key}")
 def get_mix(mix_key: str, user_id: Optional[str] = None,
             user: UserContext = Depends(get_current_user), db: Session = Depends(get_db)):
-    from models import SmartMix
+    from services.taste.mixes import visible_mixes
     uid = _target_user(user, user_id)
-    m = db.query(SmartMix).filter_by(user_id=uid, mix_key=mix_key).first()
+    m = visible_mixes(db, uid).filter_by(mix_key=mix_key).first()
     if m is None:
         raise HTTPException(status_code=404, detail="Mix not found")
     meta = _mix_meta(m, db)
